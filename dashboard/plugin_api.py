@@ -17,12 +17,14 @@ except Exception:
 
 
 def _ui() -> dict:
-    """What the pane needs from settings: the item types and the empty-pane text."""
+    """What the pane needs from settings: the item types, the empty-pane text and the snooze hours."""
     return {
         "types": {k: {"label": v.get("label", k), "icon": v.get("icon", "pin")} for k, v in settings.types().items()},
         "empty_title": settings.get("empty_title", "Inbox zero"),
         "empty_message": settings.get("empty_message", "Nothing needs you."),
         "done_days": int(settings.get("done_days", 7)),
+        "morning_hour": int(settings.get("morning_hour", 9)),
+        "evening_hour": int(settings.get("evening_hour", 20)),
     }
 
 

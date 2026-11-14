@@ -47,7 +47,7 @@ The default export is `{ id: 'desktop-inbox', name: 'Inbox', register(ctx) }`. `
 | `WaitingRow` | A chat with a pending clarify or approval. Opens that chat |
 | `CardRow` | A blocked or triage card. Opens the subscribed chat or `/kanban`. Action: archive |
 | `FailedRow` | A failed job. A click posts `/file-failure` and opens the returned item |
-| `SnoozeMenu` | Later today (+3 h), This evening (20:00, before 18:00 only), Tomorrow morning (09:00), Next week (Monday 09:00). Keys `1` to `4` pick |
+| `SnoozeMenu` | Later today (+3 h), This evening (`evening_hour`, shown until 2 hours before it), Tomorrow morning (`morning_hour`), Next week (Monday at `morning_hour`). The hours come from the backend in `ui`, default 09:00 and 20:00. Keys `1` to `4` pick |
 | `UndoToast` | The current undo message and a bar that runs for `UNDO_MS` |
 | `InboxZero` | The empty state. The check mark animates only when the user empties the inbox |
 | `InboxChip` | The status bar button. It owns the notification logic |

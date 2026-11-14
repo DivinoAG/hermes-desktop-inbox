@@ -177,6 +177,22 @@ class FailedJobsTests(unittest.TestCase):
         self.assertEqual(got, ["silent"])
 
 
+class FreshHomeTests(unittest.TestCase):
+    """A new Hermes home has no state.db yet: listing must create it and return nothing."""
+
+    def test_list_on_a_fresh_home(self):
+        try:
+            import hermes_state  # noqa: F401
+        except ImportError:
+            self.skipTest("hermes_state not importable (set PYTHONPATH to the hermes-agent checkout)")
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {"HERMES_HOME": tmp}), \
+                mock.patch.object(settings, "hermes_home", return_value=Path(tmp)), with_settings():
+            self.assertFalse((Path(tmp) / "state.db").exists())
+            self.assertEqual(core.list_items(), [])
+            self.assertTrue((Path(tmp) / "state.db").exists())
+
+
 class WebhookTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

@@ -102,8 +102,12 @@ function cleanTitle(title) {
   return t.replace(/ · [A-Z][a-z]{2} \d{1,2}( #\d+)?$/, '') || 'Untitled'
 }
 
-// Mirrors inbox_core.parse_when, but the pane sends the exact timestamp so the shown time is the stored one.
+// Snooze hours from the morning_hour / evening_hour settings (sent by the backend as ui.*_hour).
+let HOURS = { morning: 9, evening: 20 }
+
+// Mirrors core.parse_when, but the pane sends the exact timestamp so the shown time is the stored one.
 function snoozeOptions(now = new Date()) {
+  const { morning, evening } = HOURS
   const day = (plus, hour) => {
     const d = new Date(now)
     d.setDate(d.getDate() + plus)
@@ -111,9 +115,9 @@ function snoozeOptions(now = new Date()) {
     return d
   }
   const opts = [{ label: 'Later today', at: new Date(+now + 3 * 3600_000) }]
-  if (now.getHours() < 18) opts.push({ label: 'This evening', at: day(0, 20) })
-  opts.push({ label: 'Tomorrow morning', at: day(1, 9) })
-  const monday = day(1, 9)
+  if (now.getHours() < evening - 2) opts.push({ label: 'This evening', at: day(0, evening) })
+  opts.push({ label: 'Tomorrow morning', at: day(1, morning) })
+  const monday = day(1, morning)
   monday.setDate(monday.getDate() + ((7 - ((monday.getDay() + 6) % 7)) % 7 || 7))
   opts.push({ label: 'Next week', at: monday })
   return opts
@@ -554,6 +558,9 @@ function InboxPane() {
 
   const q = useItems(showDone)
   if (q.data?.ui?.types) TYPES = { ...BUILTIN_TYPES, ...q.data.ui.types }
+  if (Number.isInteger(q.data?.ui?.morning_hour) && Number.isInteger(q.data?.ui?.evening_hour)) {
+    HOURS = { morning: q.data.ui.morning_hour, evening: q.data.ui.evening_hour }
+  }
   const waitingQ = useWaiting()
   const all = q.data?.items || []
   const byNew = (a, b) => (b.unread - a.unread) || (b.started_at || 0) - (a.started_at || 0)

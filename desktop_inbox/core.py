@@ -47,6 +47,8 @@ def _session_db():
 
 
 def _ro_conn(path: Path | None = None) -> sqlite3.Connection:
+    if path is None and not _state_db().exists():
+        _session_db()  # a fresh Hermes home has no state.db yet: Hermes creates it with its schema
     conn = sqlite3.connect(f"file:{path or _state_db()}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn

@@ -47,7 +47,7 @@ A request without `id` returns `{"ok": false, "error": "missing id"}`.
 | `cards` | list of Card | From `core.attention_cards` |
 | `webhook` | object | From `webhook.status`: `enabled`, `running`, `port`, and `error` or `external` when they apply |
 | `settled` | list | From `core.settle_done_cards`: `{"task", "board", "settled"}` |
-| `ui` | object | `types` (`label`, `icon`), `empty_title`, `empty_message`, `done_days` |
+| `ui` | object | `types` (`label`, `icon`), `empty_title`, `empty_message`, `done_days`, `morning_hour`, `evening_hour` |
 
 The Item, FailedJob and Card fields are in [diagrams/class-diagram.md](diagrams/class-diagram.md).
 

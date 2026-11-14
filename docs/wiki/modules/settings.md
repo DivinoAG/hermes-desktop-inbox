@@ -28,7 +28,7 @@ Reads the plugin settings and secrets, and merges the item types. Every other Py
 | `schema_defaults` | `schema_defaults() -> dict` | Defaults of all non-secret keys in `config_schema`. Cached with `lru_cache`. |
 | `load` | `load() -> dict` | Defaults, then user values that are not `None` |
 | `get` | `get(key, default=None)` | The value, or `default` when the value is `None` or `""` |
-| `secret` | `secret(key) -> str` | `agent.secret_scope.get_secret_str(SECRET_ENV[key])`, or `""` |
+| `secret` | `secret(key) -> str` | The secret from `agent.secret_scope.get_secret_str`, looked up by the variable name that `SECRET_ENV` gives for `key`, or `""` |
 | `user_name` | `user_name() -> str` | The `user_name` setting, or `"the user"` |
 | `inbox_dir` | `inbox_dir() -> Path` | The `inbox_dir` setting with `~` expanded, or `HERMES_HOME/inbox` |
 | `types` | `types() -> dict[str, dict]` | Built-in types merged with the `types` setting |

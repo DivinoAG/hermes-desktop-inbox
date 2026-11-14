@@ -205,7 +205,7 @@ refuses all requests until `webhook_token` is set, and `POST /github` until
 carry an `Origin` header come from a web page and are refused.
 
 ```bash
-curl -H "Authorization: Bearer $DESKTOP_INBOX_WEBHOOK_TOKEN" \
+curl -H "Authorization: Bearer <your webhook_token>" \
   -d 'The backup finished with 2 warnings.' 'localhost:8788/item?type=read&title=Backup&source=nas'
 ```
 
