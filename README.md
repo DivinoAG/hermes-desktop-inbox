@@ -44,7 +44,7 @@ ask, so that you can close it.
 - **A triage queue.** Sections: Needs you, Inbox, Snoozed, Done. Every row shows the ask line,
   so you know what an item needs before you open it.
 - **Open Tasks.** A plain checklist at the top of the pane for ad-hoc tasks that land on you.
-  Type a task, press Enter for the next one, check it off and it turns into glitter. Hermes adds
+  Press + to open a task, Enter for the next one, check it off and it turns into glitter. Hermes adds
   and checks off tasks too (`hermes desktop-inbox task done "invoice"`).
 - **Snooze.** Later today, this evening, tomorrow morning, next week, or any time from the CLI.
 - **Notifications.** An in-app toast when Hermes has focus, an OS notification when it does not.

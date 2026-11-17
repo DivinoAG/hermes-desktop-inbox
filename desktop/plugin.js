@@ -547,8 +547,8 @@ function UndoToast({ onUndo }) {
 
 // ── open tasks (a plain checklist at the top) ────────────────────────────
 //
-// Ad-hoc tasks typed into the pane. Enter at the end of a task opens a new one under it, the
-// ghost row at the bottom adds at the end, the checkbox turns the task into glitter and checks it
+// Ad-hoc tasks typed into the pane. + in the header opens a task, Enter at the end of a task
+// opens a new one under it, the checkbox turns the task into glitter and checks it
 // off. Hermes adds and checks off tasks with `hermes desktop-inbox task ...`; a task that Hermes
 // checks off glitters away on the next poll too.
 
@@ -726,55 +726,6 @@ function TaskRow({ task, glitter, onCheck, onEnter, onRemoveEmpty, onSave, onMov
   })
 }
 
-function NewTaskRow({ onAdd, register }) {
-  const [text, setText] = useState('')
-  const ref = useRef(null)
-  useEffect(() => register('__new', ref.current), [])
-  const add = () => {
-    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-    if (!lines.length) return
-    setText('')
-    onAdd(lines)
-  }
-  return jsxs('div', {
-    className: 'ibx-task ibx-task-new',
-    onClick: () => ref.current?.focus(),
-    children: [
-      jsx('span', { className: 'ibx-check ibx-check-ghost', children: jsx(Codicon, { name: 'add' }) }),
-      jsx('span', {
-        className: 'ibx-task-body',
-        children: jsx('textarea', {
-          ref,
-          rows: 1,
-          value: text,
-          maxLength: 500,
-          spellCheck: false,
-          placeholder: 'Add a task',
-          className: 'ibx-task-text',
-          onChange: e => setText(e.target.value.replace(/\s*\n\s*/g, ' ')),
-          onPaste: e => {
-            const lines = e.clipboardData.getData('text').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
-            if (lines.length < 2) return
-            e.preventDefault()
-            setText('')
-            onAdd([(text + lines[0]).trim(), ...lines.slice(1)])
-          },
-          onBlur: add,
-          onKeyDown: e => {
-            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-              e.preventDefault()
-              add()
-            } else if (e.key === 'ArrowUp') {
-              e.preventDefault()
-              register.focusLast?.()
-            } else if (e.key === 'Escape') e.currentTarget.blur()
-          }
-        })
-      })
-    ]
-  })
-}
-
 function TasksSection() {
   const q = useTasks()
   const tasks = (q.data?.tasks || []).filter(t => !t.done)
@@ -863,7 +814,6 @@ function TasksSection() {
       const i = tasks.findIndex(t => t.id === task.id)
       const next = tasks[i + d]
       if (next) focusTask(next.id)
-      else if (d > 0) focusTask('__new')
     },
     onRemoveEmpty: (task, focusPrev) => {
       const i = tasks.findIndex(t => t.id === task.id)
@@ -871,7 +821,7 @@ function TasksSection() {
       patchTasks(list => list.filter(t => t.id !== task.id))
       pendingTasks.gone.add(task.id)
       afterAdd(task.id, () => taskCall({ op: 'delete', id: task.id }, () => pendingTasks.gone.delete(task.id)))
-      if (focusPrev) focusTask(tasks[i - 1]?.id || tasks[i + 1]?.id || '__new')
+      if (focusPrev) (tasks[i - 1] || tasks[i + 1]) && focusTask((tasks[i - 1] || tasks[i + 1]).id)
     },
     onCheck: (task, text) => {
       tap()
@@ -898,22 +848,23 @@ function TasksSection() {
       }, GLITTER_MS + LEAVE_MS)
     }
   }
-  register.focusLast = () => tasks.length && focusTask(tasks[tasks.length - 1].id)
+  // +: open a blank task at the end (or go to the blank one that is already there).
+  const openNew = () => {
+    tap()
+    const last = tasks[tasks.length - 1]
+    // Read the row's field, not the cache: a row being typed in saves only on Enter or blur.
+    const blank = last && !(inputs.current.get(last.id)?.value ?? last.text).trim()
+    focusTask(blank ? last.id : insertAfter(last?.id ?? null, [''])[0].id)
+  }
 
   const count = tasks.filter(t => t.text && !glitter.has(t.id)).length
   return jsxs(Section, {
     title: 'Open Tasks',
     count: count || null,
+    tools: q.isSuccess && jsx('span', { className: 'ibx-tools', children: jsx(IconButton, { label: 'New task', icon: 'add', onClick: openNew, onMouseDown: e => e.preventDefault() }) }),
     children: [
       q.data?.ok === false && jsx('div', { className: 'ibx-note', children: `Tasks: ${q.data.error}` }),
-      ...shown.map(t => jsx(TaskRow, { task: t, glitter: glitter.get(t.id), ...handlers }, t.id)),
-      q.isSuccess && jsx(NewTaskRow, {
-        register,
-        onAdd: lines => {
-          insertAfter(null, lines)
-          focusTask('__new')
-        }
-      }, '__new')
+      ...shown.map(t => jsx(TaskRow, { task: t, glitter: glitter.get(t.id), ...handlers }, t.id))
     ]
   })
 }
@@ -1343,15 +1294,11 @@ const STYLES = `
 .ibx-chip .codicon{font-size:13px}
 .ibx-task{position:relative;display:flex;align-items:flex-start;gap:10px;padding:5px 8px;border-radius:7px;transition:background 150ms ${EASE}}
 .ibx-task:hover,.ibx-task:focus-within{background:var(--chrome-action-hover)}
-.ibx-task-new{cursor:text}
-.ibx-task-new:not(:focus-within):not(:hover){background:none}
 .ibx-check{position:relative;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-top:2px;flex-shrink:0;border-radius:4px;border:1.5px solid var(--ui-stroke-secondary,var(--ui-text-quaternary));color:transparent;cursor:pointer;transition:border-color 150ms ${EASE},background 200ms ${EASE},transform 120ms ${EASE}}
 .ibx-check:hover:not(:disabled){border-color:var(--ui-accent)}
 .ibx-check:active:not(:disabled){transform:scale(.88)}
 .ibx-check:disabled{cursor:default}
 .ibx-check svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:12;stroke-dashoffset:12}
-.ibx-check-ghost{border-color:transparent;color:var(--ui-text-quaternary);cursor:text}
-.ibx-check-ghost .codicon{font-size:13px}
 .ibx-task[data-glitter] .ibx-check{background:var(--ui-accent);border-color:var(--ui-accent);color:var(--ui-bg-elevated,#fff);animation:ibx-pop 320ms ${EASE}}
 .ibx-task[data-glitter] .ibx-check svg{animation:ibx-tick 260ms ${EASE} 60ms forwards}
 .ibx-task-body{position:relative;min-width:0;flex:1;display:flex}
