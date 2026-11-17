@@ -10,13 +10,16 @@ State model (no extra database):
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -598,3 +601,126 @@ def file_failure_item(name: str) -> dict:
              f"`hermes cron runs {job['id']}`, fix local config yourself, and ask before anything that needs "
              "a login or touches anything outside this machine. Mark done once a manual `hermes cron run` succeeds.")
     return {"ok": True, **create_item("do", label, text, source="inbox pane", reply_notes=notes)}
+
+
+# ── open tasks (a plain checklist at the top of the pane) ────────────────
+#
+# Ad-hoc tasks the user types into the pane, or Hermes adds and closes from the CLI.
+# One JSON file in the inbox folder: {"tasks": [{id, text, done, created, done_at}]}, list order
+# is the shown order. A lock file serialises the pane and the CLI, so neither loses a write.
+
+TASK_MAX = 500
+
+
+def _tasks_path() -> Path:
+    return inbox_dir() / "tasks.json"
+
+
+@contextmanager
+def _tasks_locked():
+    path = _tasks_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        data = _read_json(path)
+        tasks = [t for t in data.get("tasks", []) if isinstance(t, dict) and t.get("id")]
+        before = json.dumps(tasks)
+        yield tasks
+        if json.dumps(tasks) != before:
+            _write_json(path, {"tasks": tasks})
+
+
+def _clean_text(text) -> str:
+    return " ".join(str(text or "").split())[:TASK_MAX]
+
+
+def list_tasks(include_done: bool = False, done_days: int | None = None) -> list[dict]:
+    """Open tasks in list order; with include_done also tasks closed in the last done_days."""
+    days = int(settings.get("done_days", 7)) if done_days is None else done_days
+    cutoff = time.time() - days * 86400
+    with _tasks_locked() as tasks:
+        # Prune old done tasks, so the file stays small.
+        tasks[:] = [t for t in tasks if not t.get("done") or (t.get("done_at") or 0) >= cutoff]
+        return [dict(t) for t in tasks if include_done or not t.get("done")]
+
+
+def add_task(text: str, after: str | None = None, task_id: str | None = None) -> dict:
+    """Add a task at the end, or right after the task `after`. Empty text is allowed (a new blank row)."""
+    tid = task_id if task_id and re.fullmatch(r"[a-z0-9]{6,16}", task_id) else secrets.token_hex(4)
+    task = {"id": tid, "text": _clean_text(text), "done": False, "created": time.time(), "done_at": None}
+    with _tasks_locked() as tasks:
+        if any(t["id"] == tid for t in tasks):
+            raise SystemExit(f"task id already exists: {tid}")
+        pos = next((i + 1 for i, t in enumerate(tasks) if t["id"] == after), len(tasks))
+        tasks.insert(pos, task)
+    return task
+
+
+def _find_task(tasks: list[dict], ref: str, want_done: bool | None) -> dict:
+    """Find by id, then exact text, then a unique case-insensitive substring."""
+    ref = str(ref or "").strip()
+    if not ref:
+        raise SystemExit("which task? give its id or a part of its text")
+    pool = [t for t in tasks if want_done is None or bool(t.get("done")) == want_done]
+    for t in tasks:
+        if t["id"] == ref:
+            return t
+    low = ref.lower()
+    exact = [t for t in pool if t.get("text", "").lower() == low]
+    if len(exact) == 1:
+        return exact[0]
+    hits = [t for t in pool if low in t.get("text", "").lower()]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        kind = "task" if want_done is None else "done task" if want_done else "open task"
+        raise SystemExit(f"no {kind} matches: {ref}")
+    raise SystemExit("more than one task matches, be more specific: " + "; ".join(t["text"] for t in hits[:5]))
+
+
+def edit_task(ref: str, text: str) -> dict:
+    with _tasks_locked() as tasks:
+        t = _find_task(tasks, ref, None)
+        t["text"] = _clean_text(text)
+        return dict(t)
+
+
+def task_done(ref: str) -> dict:
+    with _tasks_locked() as tasks:
+        t = _find_task(tasks, ref, False)
+        t["done"], t["done_at"] = True, time.time()
+        return dict(t)
+
+
+def task_reopen(ref: str) -> dict:
+    with _tasks_locked() as tasks:
+        t = _find_task(tasks, ref, True)
+        t["done"], t["done_at"] = False, None
+        return dict(t)
+
+
+def delete_task(ref: str) -> dict:
+    with _tasks_locked() as tasks:
+        t = _find_task(tasks, ref, None)
+        tasks.remove(t)
+        return dict(t)
+
+
+def tasks_call(body: dict) -> dict:
+    """One entry point for the pane: {"op": list|add|edit|done|reopen|delete, ...}."""
+    body = body or {}
+    op = str(body.get("op") or "list")
+    ref = str(body.get("id") or "")
+    if op == "list":
+        return {"tasks": list_tasks(include_done=bool(body.get("all")))}
+    if op == "add":
+        return {"task": add_task(body.get("text", ""), body.get("after") or None, body.get("new_id") or None)}
+    if op == "edit":
+        return {"task": edit_task(ref, body.get("text", ""))}
+    if op == "done":
+        return {"task": task_done(ref)}
+    if op == "reopen":
+        return {"task": task_reopen(ref)}
+    if op == "delete":
+        return {"task": delete_task(ref)}
+    raise SystemExit(f"unknown op: {op}")

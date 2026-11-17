@@ -64,3 +64,20 @@ hermes desktop-inbox reopen "<title>"
 
 Inside an item conversation, when the user says "done", "read" or "clear it", run
 `hermes desktop-inbox done` and confirm in one short line.
+
+## Open Tasks (the checklist at the top of the pane)
+
+A plain list of ad-hoc tasks the user types into the pane. It is not an item: no conversation,
+no ask. Use it when the user says "add X to my tasks", "I did X", "check off X" or "what is open".
+
+```bash
+hermes desktop-inbox task list                      # open tasks with their ids
+hermes desktop-inbox task add Send Dana the invoice
+hermes desktop-inbox task done invoice              # id, exact text, or a unique part of it
+hermes desktop-inbox task reopen invoice
+hermes desktop-inbox task edit <id> New text
+hermes desktop-inbox task delete <id>
+```
+
+When `done` says "more than one task matches", run `task list` and use the id. The pane picks up
+changes within 15 seconds, and a task you check off glitters away there.

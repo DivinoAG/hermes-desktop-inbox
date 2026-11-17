@@ -19,6 +19,9 @@ USAGE = """examples:
   hermes desktop-inbox list --all
   hermes desktop-inbox snooze "<title or id>" tomorrow
   hermes desktop-inbox done          # inside an item's conversation
+  hermes desktop-inbox task add "Send Dana the invoice"
+  hermes desktop-inbox task done "invoice"       # id, exact text, or a unique part of it
+  hermes desktop-inbox task list
 """
 
 
@@ -61,6 +64,21 @@ def _setup(parser) -> None:
 
     sd = sub.add_parser("settle-done", help="close items whose kanban card finished")
     sd.add_argument("--json", action="store_true")
+
+    t = sub.add_parser("task", help="the Open Tasks checklist at the top of the pane")
+    tsub = t.add_subparsers(dest="task_cmd")
+    ta = tsub.add_parser("add", help="add a task at the end of the list")
+    ta.add_argument("text", nargs="+")
+    for name, help_text in (("done", "check a task off"), ("reopen", "put a checked task back"),
+                            ("delete", "remove a task without checking it off")):
+        p = tsub.add_parser(name, help=help_text)
+        p.add_argument("ref", nargs="+", help="task id, exact text, or a unique part of the text")
+    te = tsub.add_parser("edit", help="change a task's text")
+    te.add_argument("ref")
+    te.add_argument("text", nargs="+")
+    tl = tsub.add_parser("list", help="list open tasks")
+    tl.add_argument("--all", action="store_true", help="also tasks checked off in the last days")
+    tl.add_argument("--json", action="store_true")
 
     sub.add_parser("types", help="show the item types (built-in plus settings)")
     w = sub.add_parser("webhook", help="run the webhook listener in the foreground")
@@ -107,6 +125,33 @@ def _run(args) -> int:
             for it in items:
                 flag = "✓" if it["done"] else ("z" if it["wake_at"] else ("•" if it["unread"] else " "))
                 print(f"{flag} {it['title']}   [{it['id']}]")
+        elif cmd == "task":
+            tc = getattr(args, "task_cmd", None)
+            raw = getattr(args, "ref", "")
+            ref = " ".join(raw) if isinstance(raw, list) else raw  # unquoted words work too
+            if tc == "add":
+                task = core.add_task(" ".join(args.text))
+                print(f"Added: {task['text']}   [{task['id']}]")
+            elif tc == "done":
+                print(f"Done: {core.task_done(ref)['text']}")
+            elif tc == "reopen":
+                print(f"Reopened: {core.task_reopen(ref)['text']}")
+            elif tc == "delete":
+                print(f"Deleted: {core.delete_task(ref)['text']}")
+            elif tc == "edit":
+                print(f"Edited: {core.edit_task(ref, ' '.join(args.text))['text']}")
+            elif tc == "list":
+                tasks = [t for t in core.list_tasks(include_done=args.all) if t["text"]]
+                if args.json:
+                    print(json.dumps(tasks, ensure_ascii=False, indent=2))
+                    return 0
+                if not tasks:
+                    print("No open tasks.")
+                for task in tasks:
+                    print(f"{'[x]' if task['done'] else '[ ]'} {task['text']}   [{task['id']}]")
+            else:
+                print("usage: hermes desktop-inbox task {add,done,reopen,edit,delete,list}")
+                return 1
         elif cmd == "types":
             from .desktop_inbox import settings
             for name, spec in settings.types().items():
@@ -126,7 +171,7 @@ def _run(args) -> int:
             else:
                 webhook.serve_forever()
         else:
-            print("usage: hermes desktop-inbox {new,list,done,reopen,snooze,wake,settle-done,types,webhook}")
+            print("usage: hermes desktop-inbox {new,list,done,reopen,snooze,wake,settle-done,task,types,webhook}")
             return 1
     except SystemExit as exc:
         if isinstance(exc.code, str):

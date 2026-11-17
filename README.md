@@ -43,6 +43,9 @@ ask, so that you can close it.
   is its own thread with its own ask.
 - **A triage queue.** Sections: Needs you, Inbox, Snoozed, Done. Every row shows the ask line,
   so you know what an item needs before you open it.
+- **Open Tasks.** A plain checklist at the top of the pane for ad-hoc tasks that land on you.
+  Type a task, press Enter for the next one, check it off and it turns into glitter. Hermes adds
+  and checks off tasks too (`hermes desktop-inbox task done "invoice"`).
 - **Snooze.** Later today, this evening, tomorrow morning, next week, or any time from the CLI.
 - **Notifications.** An in-app toast when Hermes has focus, an OS notification when it does not.
 - **Optional webhook.** GitHub review requests and any `POST` can file items.
@@ -183,6 +186,10 @@ plugins:
 | `hermes desktop-inbox snooze [REF] [WHEN]` | Parks an item. `WHEN`: `30m`, `2h`, `1d`, `1w`, `tomorrow`, `evening`, `next-week`, a weekday, or an ISO date-time. Default `tomorrow`. |
 | `hermes desktop-inbox wake REF` | Brings a snoozed item back now. |
 | `hermes desktop-inbox settle-done` | Closes items whose kanban card is done. The pane does this on every poll. |
+| `hermes desktop-inbox task add TEXT` | Adds an Open Task at the end of the list. |
+| `hermes desktop-inbox task done REF` | Checks a task off. `REF` is the task id, its exact text, or a unique part of it. |
+| `hermes desktop-inbox task reopen REF` / `edit REF TEXT` / `delete REF` | Puts a checked task back, changes its text, or removes it. |
+| `hermes desktop-inbox task list [--all] [--json]` | Lists open tasks (and with `--all`, tasks checked off in the last `done_days`). |
 | `hermes desktop-inbox types` | Shows the item types. |
 | `hermes desktop-inbox webhook [--test]` | Runs the webhook listener in the foreground, or posts a test item to it. |
 
@@ -223,7 +230,7 @@ payloads are kept in `<inbox folder>/webhook-log/`.
   `cron/output/` for job health, and every `kanban.db` (read-only) for blocked cards.
 - **Writes** session changes only through Hermes's public `SessionDB` methods: title, folder,
   archive state, the hidden flag on an item's opening message and its first Hermes message. It
-  writes its own files (`snooze.json`, `.settled.json`, `.seeds/`, `webhook-log/`) in the inbox
+  writes its own files (`tasks.json`, `snooze.json`, `.settled.json`, `.seeds/`, `webhook-log/`) in the inbox
   folder.
 - **Runs** `hermes chat` once per new item (one model turn, to write the ask line; it never inherits YOLO or auto-approve mode from its parent),
   `hermes kanban archive` when you archive a card from the pane, and `gh api user` once when the

@@ -109,3 +109,13 @@ def file_failure(body: dict):
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+@router.post("/tasks")
+def tasks(body: dict):
+    """Open tasks: {"op": "list" | "add" | "edit" | "done" | "reopen" | "delete", ...}. See core.tasks_call."""
+    def run():
+        importlib.reload(settings)
+        importlib.reload(core)  # new ops go live without a gateway restart
+        return core.tasks_call(body)
+    return _guard(run)

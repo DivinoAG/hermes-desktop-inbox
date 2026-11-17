@@ -544,6 +544,380 @@ function UndoToast({ onUndo }) {
   })
 }
 
+
+// ── open tasks (a plain checklist at the top) ────────────────────────────
+//
+// Ad-hoc tasks typed into the pane. Enter at the end of a task opens a new one under it, the
+// ghost row at the bottom adds at the end, the checkbox turns the task into glitter and checks it
+// off. Hermes adds and checks off tasks with `hermes desktop-inbox task ...`; a task that Hermes
+// checks off glitters away on the next poll too.
+
+const TASKS_KEY = [ID, 'tasks']
+const GLITTER_MS = 900
+const GLITTER_COLORS = ['#D0A215', '#DA702C', '#879A39', '#3AA99F', '#4385BE', '#8B7EC8', '#CE5D97', 'var(--ui-accent)']
+const newTaskId = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), b => b.toString(16).padStart(2, '0')).join('')
+
+// Writes still on their way to the server. Every fetch lays them over the answer, so a poll that
+// lands between a keystroke and its write never drops or reverts a row you are typing in.
+const pendingTasks = { adds: new Map(), gone: new Set(), edits: new Map() }
+
+async function fetchTasks() {
+  const res = await rest('/tasks', { method: 'POST', body: { op: 'list' } })
+  if (!res?.tasks) return res
+  const list = res.tasks.filter(t => !pendingTasks.gone.has(t.id)).map(t => (pendingTasks.edits.has(t.id) ? { ...t, text: pendingTasks.edits.get(t.id) } : t))
+  for (const [id, { task, after }] of pendingTasks.adds) {
+    if (list.some(t => t.id === id) || pendingTasks.gone.has(id)) continue
+    const i = after ? list.findIndex(t => t.id === after) : -1
+    list.splice(i < 0 ? list.length : i + 1, 0, { ...task, text: pendingTasks.edits.get(id) ?? task.text })
+  }
+  return { ...res, tasks: list }
+}
+
+let taskWrites = 0
+async function taskCall(body, mark) {
+  taskWrites++
+  let res
+  try {
+    res = await rest('/tasks', { method: 'POST', body })
+  } catch (e) {
+    res = { ok: false, error: e?.message }
+  } finally {
+    mark?.()
+    taskWrites--
+  }
+  if (!res?.ok) host.notify({ kind: 'error', message: `Tasks: ${res?.error || 'request failed'}` })
+  if (!taskWrites) queryClient.invalidateQueries({ queryKey: TASKS_KEY })
+  return res
+}
+
+function useTasks() {
+  return useQuery({
+    queryKey: TASKS_KEY,
+    queryFn: fetchTasks,
+    refetchInterval: 15_000,
+    staleTime: 5_000
+  })
+}
+
+// Optimistic change to the cached list; cancel a poll in flight first so it cannot undo this.
+function patchTasks(fn) {
+  queryClient.cancelQueries({ queryKey: TASKS_KEY })
+  queryClient.setQueryData(TASKS_KEY, d => (d?.tasks ? { ...d, tasks: fn(d.tasks) } : d))
+}
+
+// A row typed a moment ago may still be on its way to the server: wait for its add first.
+async function afterAdd(id, run) {
+  for (let i = 0; i < 100 && pendingTasks.adds.has(id); i++) await new Promise(r => setTimeout(r, 50))
+  return run()
+}
+
+// Ids the pane itself removed, so the poll diff does not glitter them a second time.
+const goneLocally = new Set()
+
+function Glitter() {
+  const bits = useRef(null)
+  bits.current ??= Array.from({ length: 34 }, (_, k) => {
+    const a = Math.random() * Math.PI * 2
+    const r = 14 + Math.random() * 30
+    return {
+      k,
+      style: {
+        left: `${4 + Math.random() * 88}%`,
+        top: `${20 + Math.random() * 60}%`,
+        '--dx': `${Math.cos(a) * r}px`,
+        '--dy': `${Math.sin(a) * r - 10}px`,
+        '--s': (0.5 + Math.random() * 0.9).toFixed(2),
+        '--c': GLITTER_COLORS[k % GLITTER_COLORS.length],
+        animationDelay: `${Math.round(Math.random() * 160)}ms`
+      },
+      star: k % 4 === 0
+    }
+  })
+  return jsx('span', {
+    className: 'ibx-glitter',
+    'aria-hidden': true,
+    children: bits.current.map(b => jsx('i', { className: b.star ? 'ibx-star' : undefined, style: b.style }, b.k))
+  })
+}
+
+function TaskRow({ task, glitter, onCheck, onEnter, onRemoveEmpty, onSave, onMove, onPasteLines, register }) {
+  const [text, setText] = useState(task.text)
+  const focused = useRef(false)
+  const ref = useRef(null)
+  useEffect(() => {
+    if (!focused.current) setText(task.text)
+  }, [task.text])
+  useEffect(() => register(task.id, ref.current), [task.id])
+  const save = () => text.trim() !== task.text && onSave(task, text.trim())
+
+  return jsx('div', {
+    className: 'ibx-collapse',
+    'data-leaving': glitter === 'leave' || undefined,
+    children: jsx('div', {
+      children: jsxs('div', {
+        className: 'ibx-task',
+        'data-glitter': glitter ? '' : undefined,
+        children: [
+          jsx('button', {
+            type: 'button',
+            role: 'checkbox',
+            'aria-checked': !!glitter,
+            'aria-label': 'Check off',
+            className: 'ibx-check',
+            tabIndex: -1,
+            disabled: !!glitter || !text.trim(),
+            onMouseDown: e => e.preventDefault(), // keep the caret where it is
+            onClick: () => {
+              save()
+              onCheck(task, text.trim())
+            },
+            children: jsx('svg', { viewBox: '0 0 16 16', 'aria-hidden': true, children: jsx('path', { d: 'M4 8.4l2.6 2.6L12 5.6' }) })
+          }),
+          jsxs('span', {
+            className: 'ibx-task-body',
+            children: [
+              jsx('textarea', {
+                ref,
+                rows: 1,
+                value: text,
+                maxLength: 500,
+                spellCheck: false,
+                className: 'ibx-task-text',
+                readOnly: !!glitter,
+                onFocus: () => (focused.current = true),
+                onBlur: () => {
+                  focused.current = false
+                  if (!text.trim()) onRemoveEmpty(task, false)
+                  else save()
+                },
+                onChange: e => setText(e.target.value.replace(/\s*\n\s*/g, ' ')),
+                onPaste: e => {
+                  const lines = e.clipboardData.getData('text').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+                  if (lines.length < 2) return
+                  e.preventDefault()
+                  const first = (text + lines[0]).trim()
+                  setText(first)
+                  onSave(task, first)
+                  onPasteLines(task, lines.slice(1))
+                },
+                onKeyDown: e => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    if (!text.trim()) return
+                    save()
+                    onEnter(task)
+                  } else if (e.key === 'Backspace' && !text) {
+                    e.preventDefault()
+                    onRemoveEmpty(task, true)
+                  } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                    e.preventDefault()
+                    onMove(task, e.key === 'ArrowUp' ? -1 : 1)
+                  } else if (e.key === 'Escape') {
+                    e.currentTarget.blur()
+                  }
+                }
+              }),
+              glitter && jsx(Glitter, {})
+            ]
+          })
+        ]
+      })
+    })
+  })
+}
+
+function NewTaskRow({ onAdd, register }) {
+  const [text, setText] = useState('')
+  const ref = useRef(null)
+  useEffect(() => register('__new', ref.current), [])
+  const add = () => {
+    const lines = text.split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+    if (!lines.length) return
+    setText('')
+    onAdd(lines)
+  }
+  return jsxs('div', {
+    className: 'ibx-task ibx-task-new',
+    onClick: () => ref.current?.focus(),
+    children: [
+      jsx('span', { className: 'ibx-check ibx-check-ghost', children: jsx(Codicon, { name: 'add' }) }),
+      jsx('span', {
+        className: 'ibx-task-body',
+        children: jsx('textarea', {
+          ref,
+          rows: 1,
+          value: text,
+          maxLength: 500,
+          spellCheck: false,
+          placeholder: 'Add a task',
+          className: 'ibx-task-text',
+          onChange: e => setText(e.target.value.replace(/\s*\n\s*/g, ' ')),
+          onPaste: e => {
+            const lines = e.clipboardData.getData('text').split(/\r?\n/).map(l => l.trim()).filter(Boolean)
+            if (lines.length < 2) return
+            e.preventDefault()
+            setText('')
+            onAdd([(text + lines[0]).trim(), ...lines.slice(1)])
+          },
+          onBlur: add,
+          onKeyDown: e => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+              e.preventDefault()
+              add()
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault()
+              register.focusLast?.()
+            } else if (e.key === 'Escape') e.currentTarget.blur()
+          }
+        })
+      })
+    ]
+  })
+}
+
+function TasksSection() {
+  const q = useTasks()
+  const tasks = (q.data?.tasks || []).filter(t => !t.done)
+  const [glitter, setGlitter] = useState(() => new Map()) // id -> 'on' | 'leave'
+  const [vanishing, setVanishing] = useState([]) // tasks Hermes checked off: [{task, index}]
+  const inputs = useRef(new Map())
+  const register = useCallback((id, el) => {
+    if (el) inputs.current.set(id, el)
+    return () => inputs.current.delete(id)
+  }, [])
+
+  // A row added a moment ago registers its input after the next paint: try for a few frames.
+  const focusTask = (id, atEnd = true, tries = 12) =>
+    requestAnimationFrame(() => {
+      const el = inputs.current.get(id)
+      if (!el) return tries > 0 && focusTask(id, atEnd, tries - 1)
+      el.focus({ preventScroll: true })
+      if (atEnd) el.setSelectionRange(el.value.length, el.value.length)
+      el.scrollIntoView({ block: 'nearest' })
+    })
+
+  // Glitter tasks that left the list on a poll (Hermes checked them off from a chat).
+  const prev = useRef(null)
+  useEffect(() => {
+    if (!q.data?.tasks) return
+    const now = new Set(tasks.map(t => t.id))
+    const before = prev.current
+    prev.current = tasks
+    if (!before) return
+    const gone = before
+      .map((t, index) => ({ task: t, index }))
+      .filter(x => !now.has(x.task.id) && !goneLocally.has(x.task.id) && x.task.text)
+    gone.forEach(x => goneLocally.add(x.task.id))
+    if (!gone.length) return
+    setVanishing(v => [...v, ...gone])
+    const ids = gone.map(x => x.task.id)
+    setGlitter(m => new Map([...m, ...ids.map(id => [id, 'on'])]))
+    setTimeout(() => setGlitter(m => new Map([...m, ...ids.map(id => [id, 'leave'])])), GLITTER_MS)
+    setTimeout(() => {
+      setVanishing(v => v.filter(x => !ids.includes(x.task.id)))
+      setGlitter(m => new Map([...m].filter(([k]) => !ids.includes(k))))
+    }, GLITTER_MS + LEAVE_MS)
+  }, [q.dataUpdatedAt])
+
+  const shown = [...tasks]
+  for (const v of vanishing) if (!shown.some(t => t.id === v.task.id)) shown.splice(Math.min(v.index, shown.length), 0, v.task)
+
+  const insertAfter = (afterId, texts) => {
+    const fresh = texts.map(text => ({ id: newTaskId(), text, done: false, created: Date.now() / 1000, done_at: null }))
+    patchTasks(list => {
+      const i = afterId ? list.findIndex(t => t.id === afterId) : -1
+      const at = i < 0 ? list.length : i + 1
+      return [...list.slice(0, at), ...fresh, ...list.slice(at)]
+    })
+    // One after another, so the server keeps the order.
+    let after = afterId
+    for (const t of fresh) {
+      pendingTasks.adds.set(t.id, { task: t, after })
+      after = t.id
+    }
+    ;(async () => {
+      for (const t of fresh) {
+        const { after } = pendingTasks.adds.get(t.id)
+        await taskCall({ op: 'add', text: pendingTasks.edits.get(t.id) ?? t.text, after: after || undefined, new_id: t.id }, () => pendingTasks.adds.delete(t.id))
+      }
+    })()
+    return fresh
+  }
+
+  const handlers = {
+    register,
+    onSave: (task, text) => {
+      patchTasks(list => list.map(t => (t.id === task.id ? { ...t, text } : t)))
+      pendingTasks.edits.set(task.id, text)
+      afterAdd(task.id, () => taskCall({ op: 'edit', id: task.id, text }, () => pendingTasks.edits.get(task.id) === text && pendingTasks.edits.delete(task.id)))
+    },
+    onEnter: task => {
+      const [t] = insertAfter(task.id, [''])
+      focusTask(t.id)
+    },
+    onPasteLines: (task, lines) => {
+      const fresh = insertAfter(task.id, lines)
+      focusTask(fresh[fresh.length - 1].id)
+    },
+    onMove: (task, d) => {
+      const i = tasks.findIndex(t => t.id === task.id)
+      const next = tasks[i + d]
+      if (next) focusTask(next.id)
+      else if (d > 0) focusTask('__new')
+    },
+    onRemoveEmpty: (task, focusPrev) => {
+      const i = tasks.findIndex(t => t.id === task.id)
+      goneLocally.add(task.id)
+      patchTasks(list => list.filter(t => t.id !== task.id))
+      pendingTasks.gone.add(task.id)
+      afterAdd(task.id, () => taskCall({ op: 'delete', id: task.id }, () => pendingTasks.gone.delete(task.id)))
+      if (focusPrev) focusTask(tasks[i - 1]?.id || tasks[i + 1]?.id || '__new')
+    },
+    onCheck: (task, text) => {
+      tap()
+      haptic('success')
+      goneLocally.add(task.id)
+      const index = tasks.findIndex(t => t.id === task.id)
+      setGlitter(m => new Map(m).set(task.id, 'on'))
+      setTimeout(() => setGlitter(m => new Map(m).set(task.id, 'leave')), GLITTER_MS)
+      setTimeout(() => {
+        patchTasks(list => list.filter(t => t.id !== task.id))
+        setGlitter(m => {
+          const n = new Map(m)
+          n.delete(task.id)
+          return n
+        })
+        pendingTasks.gone.add(task.id)
+        const done = afterAdd(task.id, () => taskCall({ op: 'done', id: task.id }, () => pendingTasks.gone.delete(task.id)))
+        showUndo(`Done · ${text || task.text}`, async () => {
+          goneLocally.delete(task.id)
+          patchTasks(list => (list.some(t => t.id === task.id) ? list : [...list.slice(0, index), { ...task, text: text || task.text }, ...list.slice(index)]))
+          await done
+          taskCall({ op: 'reopen', id: task.id })
+        })
+      }, GLITTER_MS + LEAVE_MS)
+    }
+  }
+  register.focusLast = () => tasks.length && focusTask(tasks[tasks.length - 1].id)
+
+  const count = tasks.filter(t => t.text && !glitter.has(t.id)).length
+  return jsxs(Section, {
+    title: 'Open Tasks',
+    count: count || null,
+    children: [
+      q.data?.ok === false && jsx('div', { className: 'ibx-note', children: `Tasks: ${q.data.error}` }),
+      ...shown.map(t => jsx(TaskRow, { task: t, glitter: glitter.get(t.id), ...handlers }, t.id)),
+      q.isSuccess && jsx(NewTaskRow, {
+        register,
+        onAdd: lines => {
+          insertAfter(null, lines)
+          focusTask('__new')
+        }
+      }, '__new')
+    ]
+  })
+}
+
 // ── the pane ─────────────────────────────────────────────────────────────
 
 function InboxPane() {
@@ -659,11 +1033,11 @@ function InboxPane() {
   }
 
   const onKeyDown = e => {
+    if (e.target.closest?.('input, textarea, [contenteditable=true]')) return
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) {
       if ((e.metaKey || e.ctrlKey) && e.key === 'z' && undo() != null) e.preventDefault()
       return
     }
-    if (e.target.closest?.('input, textarea, [contenteditable=true]')) return
     const i = order.findIndex(r => r.key === sel)
     const row = order[i]
     const move = d => {
@@ -725,6 +1099,7 @@ function InboxPane() {
         children: jsxs('div', {
           className: 'ibx-list',
           children: [
+            jsx(TasksSection, {}, 'tasks'),
             q.isPending && jsx('div', { className: 'ibx-skeleton', children: [0, 1, 2].map(k => jsx('div', {}, k)) }),
             q.data?.ok === false && jsx('div', { className: 'ibx-note', children: `Backend error: ${q.data.error}` }),
             q.isError && !q.data && jsx('div', { className: 'ibx-note', children: 'Inbox backend unreachable. Is desktop-inbox enabled (hermes plugins enable desktop-inbox)?' }),
@@ -966,6 +1341,32 @@ const STYLES = `
 .ibx-chip[data-active]{color:var(--ui-text-secondary)}
 .ibx-chip[data-active] .ibx-mono{color:var(--ui-accent)}
 .ibx-chip .codicon{font-size:13px}
+.ibx-task{position:relative;display:flex;align-items:flex-start;gap:10px;padding:5px 8px;border-radius:7px;transition:background 150ms ${EASE}}
+.ibx-task:hover,.ibx-task:focus-within{background:var(--chrome-action-hover)}
+.ibx-task-new{cursor:text}
+.ibx-task-new:not(:focus-within):not(:hover){background:none}
+.ibx-check{position:relative;display:inline-flex;align-items:center;justify-content:center;width:15px;height:15px;margin-top:2px;flex-shrink:0;border-radius:4px;border:1.5px solid var(--ui-stroke-secondary,var(--ui-text-quaternary));color:transparent;cursor:pointer;transition:border-color 150ms ${EASE},background 200ms ${EASE},transform 120ms ${EASE}}
+.ibx-check:hover:not(:disabled){border-color:var(--ui-accent)}
+.ibx-check:active:not(:disabled){transform:scale(.88)}
+.ibx-check:disabled{cursor:default}
+.ibx-check svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:12;stroke-dashoffset:12}
+.ibx-check-ghost{border-color:transparent;color:var(--ui-text-quaternary);cursor:text}
+.ibx-check-ghost .codicon{font-size:13px}
+.ibx-task[data-glitter] .ibx-check{background:var(--ui-accent);border-color:var(--ui-accent);color:var(--ui-bg-elevated,#fff);animation:ibx-pop 320ms ${EASE}}
+.ibx-task[data-glitter] .ibx-check svg{animation:ibx-tick 260ms ${EASE} 60ms forwards}
+.ibx-task-body{position:relative;min-width:0;flex:1;display:flex}
+.ibx-task-text{flex:1;min-width:0;resize:none;border:0;outline:0;padding:0;margin:0;background:none;font:inherit;font-size:13px;line-height:19px;color:var(--ui-text-primary);field-sizing:content;min-height:19px;overflow:hidden;overflow-wrap:anywhere}
+.ibx-task-text::placeholder{color:var(--ui-text-quaternary)}
+.ibx-task[data-glitter] .ibx-task-text{animation:ibx-dissolve ${GLITTER_MS}ms ${EASE} forwards}
+.ibx-glitter{position:absolute;inset:0;pointer-events:none}
+.ibx-collapse:not([data-leaving])>div:has(>.ibx-task[data-glitter]){overflow:visible}
+.ibx-task[data-glitter]{z-index:2}
+.ibx-glitter i{position:absolute;width:4px;height:4px;border-radius:99px;background:var(--c);box-shadow:0 0 6px var(--c);opacity:0;animation:ibx-spark 820ms ${EASE} forwards}
+.ibx-glitter i.ibx-star{width:7px;height:7px;border-radius:0;clip-path:polygon(50% 0,62% 38%,100% 50%,62% 62%,50% 100%,38% 62%,0 50%,38% 38%)}
+@keyframes ibx-spark{0%{opacity:0;transform:translate(0,0) scale(0)}20%{opacity:1;transform:translate(calc(var(--dx)*.25),calc(var(--dy)*.25)) scale(calc(var(--s)*1.3)) rotate(40deg)}100%{opacity:0;transform:translate(var(--dx),var(--dy)) scale(0) rotate(180deg)}}
+@keyframes ibx-dissolve{0%{opacity:1;filter:none}35%{opacity:.85;color:var(--ui-accent);filter:blur(0)}100%{opacity:0;filter:blur(3px);letter-spacing:.12em}}
+@keyframes ibx-pop{40%{transform:scale(1.25)}100%{transform:scale(1)}}
+@keyframes ibx-tick{to{stroke-dashoffset:0}}
 @keyframes ibx-in{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 @keyframes ibx-up{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
 @keyframes ibx-bar{from{transform:scaleX(1)}to{transform:scaleX(0)}}

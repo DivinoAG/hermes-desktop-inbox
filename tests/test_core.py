@@ -315,5 +315,69 @@ class ChildEnvTests(unittest.TestCase):
             self.assertNotIn(key, env)
         self.assertEqual(env["HERMES_INBOX_ITEM"], "1")
 
+class TaskTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.patch = mock.patch.object(settings, "inbox_dir", return_value=Path(self.tmp.name))
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def texts(self, **kw):
+        return [t["text"] for t in core.list_tasks(**kw)]
+
+    def test_add_keeps_order_and_inserts_after(self):
+        a = core.add_task("Send the invoice")
+        core.add_task("Call the bank")
+        core.add_task("  Book   a  table ", after=a["id"])
+        self.assertEqual(self.texts(), ["Send the invoice", "Book a table", "Call the bank"])
+
+    def test_pane_chosen_id_and_refusals(self):
+        self.assertEqual(core.add_task("x", task_id="abc12345")["id"], "abc12345")
+        with self.assertRaises(SystemExit):
+            core.add_task("y", task_id="abc12345")
+        self.assertNotEqual(core.add_task("z", task_id="../../etc")["id"], "../../etc")
+
+    def test_done_by_id_text_or_unique_part(self):
+        a = core.add_task("Send Dana the invoice")
+        core.add_task("Ship SOLD-3478 fix")
+        core.add_task("Ship the demo video")
+        core.task_done("invoice")
+        self.assertTrue(next(t for t in core.list_tasks(include_done=True) if t["id"] == a["id"])["done"])
+        with self.assertRaises(SystemExit) as many:
+            core.task_done("ship")
+        self.assertIn("more than one", str(many.exception))
+        core.task_done("sold-3478")
+        self.assertEqual(self.texts(), ["Ship the demo video"])
+        with self.assertRaises(SystemExit):
+            core.task_done("nothing like this")
+
+    def test_reopen_edit_delete(self):
+        a = core.add_task("Renew passport")
+        core.task_done(a["id"])
+        self.assertEqual(self.texts(), [])
+        core.task_reopen("passport")
+        core.edit_task(a["id"], "Renew passport and ID")
+        self.assertEqual(self.texts(), ["Renew passport and ID"])
+        core.delete_task(a["id"])
+        self.assertEqual(self.texts(include_done=True), [])
+
+    def test_old_done_tasks_are_pruned(self):
+        a = core.add_task("Old one")
+        core.task_done(a["id"])
+        self.assertEqual(len(core.list_tasks(include_done=True, done_days=7)), 1)
+        self.assertEqual(core.list_tasks(include_done=True, done_days=-1), [])
+        self.assertEqual(core.list_tasks(include_done=True, done_days=7), [])
+
+    def test_tasks_call_routes_ops(self):
+        t = core.tasks_call({"op": "add", "text": "From the pane"})["task"]
+        core.tasks_call({"op": "done", "id": t["id"]})
+        self.assertEqual(core.tasks_call({"op": "list"})["tasks"], [])
+        with self.assertRaises(SystemExit):
+            core.tasks_call({"op": "drop-table"})
+
+
 if __name__ == "__main__":
     unittest.main()
