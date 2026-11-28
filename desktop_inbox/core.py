@@ -44,14 +44,21 @@ def hermes_bin() -> str:
     return "hermes"
 
 
-def _session_db():
-    from hermes_state import SessionDB
-    return SessionDB()
+def _store():
+    """A handle on this profile's session store (Hermes's storage interface). Use it in a `with`
+    block so the handle is released."""
+    from persistence_assembly import open_persistence, profile_scope
+    return open_persistence(profile_scope(), eager=True)
+
+
+def _set_archived(sid: str, archived: bool) -> None:
+    with _store() as store:
+        store.sessions.set_archived(sid, archived)
 
 
 def _ro_conn(path: Path | None = None) -> sqlite3.Connection:
     if path is None and not _state_db().exists():
-        _session_db()  # a fresh Hermes home has no state.db yet: Hermes creates it with its schema
+        _store().close()  # a fresh Hermes home has no state.db yet: Hermes creates it with its schema
     conn = sqlite3.connect(f"file:{path or _state_db()}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
@@ -341,7 +348,7 @@ def load_snoozes() -> dict[str, dict]:
 def snooze(ref: str | None, wake_at: float, note: str = "") -> dict:
     sid = resolve(ref)
     row = _assert_inbox_session(sid)
-    _session_db().set_session_archived(sid, True)
+    _set_archived(sid, True)
     data = load_snoozes()
     data[sid] = {"title": row["title"], "wake_at": float(wake_at), "note": note.strip()}
     _write_json(_snooze_path(), data)
@@ -355,7 +362,7 @@ def _wake_sid(sid: str) -> dict:
     with _ro_conn() as conn:
         row = conn.execute("SELECT title, archived FROM sessions WHERE id = ?", (sid,)).fetchone()
     if row and row["archived"]:
-        _session_db().set_session_archived(sid, False)
+        _set_archived(sid, False)
     return {"id": sid, "title": row["title"] if row else (entry or {}).get("title", ""), "woke": True}
 
 
@@ -433,7 +440,7 @@ def settle_done_cards(min_age: int | None = None) -> list[dict]:
                                     (r["chat_id"],)).fetchone()
             if sess is None or sess["cwd"] != folder or sess["archived"]:
                 continue  # only inbox items settle; other subscribed chats keep their history
-            _session_db().set_session_archived(r["chat_id"], True)
+            _set_archived(r["chat_id"], True)
             out.append({"task": r["task_id"], "board": board, "settled": sess["title"]})
     if inbox_dir().exists() or state:
         _write_json(path, {k: v for k, v in state.items() if time.time() - v.get("at", 0) < 30 * 86400})
@@ -471,14 +478,22 @@ def resolve(ref: str | None) -> str:
 def mark_done(ref: str | None) -> dict:
     sid = resolve(ref)
     row = _assert_inbox_session(sid)
-    _session_db().set_session_archived(sid, True)
+    _set_archived(sid, True)
+    _drop_snooze(sid)  # a done item must leave Snoozed, or wake_due() brings it back
     return {"id": sid, "title": row["title"], "done": True}
+
+
+def _drop_snooze(sid: str) -> None:
+    data = load_snoozes()
+    if data.pop(sid, None) is not None:
+        _write_json(_snooze_path(), data)
 
 
 def reopen(ref: str | None) -> dict:
     sid = resolve(ref)
     row = _assert_inbox_session(sid)
-    _session_db().set_session_archived(sid, False)
+    _set_archived(sid, False)
+    _drop_snooze(sid)
     return {"id": sid, "title": row["title"], "done": False}
 
 
@@ -518,29 +533,32 @@ def _clean_env() -> dict:
     return env
 
 
-def present(sid: str, kind: str, source: str, body: str, db=None) -> bool:
+def present(sid: str, kind: str, source: str, body: str, store=None) -> bool:
     """Make the conversation read like Hermes started it.
 
     `hermes chat` stores the seed (instructions + content) as the first USER message, which
     Desktop paints as the user's own bubble with raw markdown. So: mark the seed row hidden (the
     model still sees it, the UI never paints it) and replace Hermes's one-line reply with the
-    readable message: header, the content, then the ask. Public SessionDB calls only. Best
+    readable message: header, the content, then the ask. Storage interface calls only. Best
     effort: on any failure the item still works, it just looks plainer.
     """
-    db = db or _session_db()
+    if store is None:
+        with _store() as own:
+            return present(sid, kind, source, body, own)
+    from persistence.conversation.messages import NewMessage
     try:
-        msgs = db.get_messages(sid)
+        msgs = [row.as_wire_row() for row in store.messages.read_transcript(sid)]
         user = next((m for m in msgs if m.get("role") == "user"), None)
         reply = next((m for m in msgs if m.get("role") == "assistant" and m.get("content")), None)
         if not user or not reply:
             return False
-        db.set_latest_matching_message_display_kind(sid, role="user", content=user["content"],
-                                                    display_kind="hidden")
+        store.messages.set_latest_matching_message_display_kind(sid, role="user", content=user["content"],
+                                                                display_kind="hidden")
         spec = settings.types()[kind]
         ask = " ".join(str(reply["content"] or "").split()) or f"{spec['label']} needed."
         text = f"_📥 From `{source}` · {spec['emoji']} {spec['label']}_\n\n{body.strip()}\n\n---\n**{ask}**"
-        db.append_message(sid, "assistant", text)
-        db.deactivate_message(sid, int(reply["id"]))
+        store.messages.append(sid, NewMessage(role="assistant", content=text))
+        store.messages.deactivate_message(sid, int(reply["id"]))
         return True
     except Exception:
         return False
@@ -571,10 +589,10 @@ def create_item(kind: str, name: str, body: str, source: str = "manual", reply_n
     if not m:
         raise SystemExit(f"inbox: hermes chat did not return a session id (exit {proc.returncode}):\n{out[-1500:]}")
     sid = m.group(1)
-    db = _session_db()
-    db.update_session_cwd(sid, str(folder))  # files it under the Inbox project
-    db.set_session_title(sid, title)
-    present(sid, kind, source, body, db)
+    with _store() as store:
+        store.sessions.update_cwd(sid, str(folder))  # files it under the Inbox project
+        store.sessions.set_title(sid, title)
+        present(sid, kind, source, body, store)
     with _ro_conn() as conn:
         row = conn.execute("SELECT title, cwd FROM sessions WHERE id = ?", (sid,)).fetchone()
     if row is None or row["cwd"] != str(folder) or row["title"] != title:

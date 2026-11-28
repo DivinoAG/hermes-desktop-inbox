@@ -182,9 +182,9 @@ class FreshHomeTests(unittest.TestCase):
 
     def test_list_on_a_fresh_home(self):
         try:
-            import hermes_state  # noqa: F401
+            import persistence_assembly  # noqa: F401
         except ImportError:
-            self.skipTest("hermes_state not importable (set PYTHONPATH to the hermes-agent checkout)")
+            self.skipTest("persistence_assembly not importable (set PYTHONPATH to the hermes-agent checkout)")
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.dict(os.environ, {"HERMES_HOME": tmp}), \
                 mock.patch.object(settings, "hermes_home", return_value=Path(tmp)), with_settings():
