@@ -7,6 +7,11 @@
  * The pane is a triage queue: every row says what it needs (the item's ask line), actions are
  * optimistic with an Undo toast, and the keyboard works it top to bottom
  * (j/k move, Enter open, e done, s snooze, z undo).
+ *
+ * Four doors reach it: the status-bar chip (a count that toggles the pane), a sidebar row,
+ * the ⌘K command "Open Inbox" and mod+alt+i — all of which work with the status bar hidden.
+ * The `display` setting picks the surface (docked | floating | off); `off` registers no pane
+ * and leaves /inbox as the page the other three doors open.
  */
 import {
   cn,
@@ -17,8 +22,12 @@ import {
   DropdownMenuTrigger,
   haptic,
   host,
+  KEYBINDS_AREA,
+  PALETTE_AREA,
   queryClient,
+  ROUTES_AREA,
   ScrollArea,
+  SIDEBAR_NAV_AREA,
   Tip,
   useQuery
 } from '@hermes/plugin-sdk'
@@ -31,6 +40,13 @@ const POLL_MS = 60_000
 const KEY = [ID, 'items']
 const UNDO_MS = 5_000
 const LEAVE_MS = 200
+
+// `display` (plugin.yaml): docked is the right side panel, floating a card above the tree,
+// off registers no pane at all and leaves the /inbox page as the only surface.
+const DISPLAY_KEY = 'display'
+const MODES = new Set(['docked', 'floating', 'off'])
+// Older desktops have no paneVisibility; the chip then trusts its own registration.
+const hasPaneVisibility = typeof host.paneVisibility === 'function'
 
 // Built-in types; the backend sends the merged list (built-in plus the `types` setting) as ui.types.
 const BUILTIN_TYPES = {
@@ -1104,6 +1120,144 @@ function InboxPane() {
   })
 }
 
+// ── doors + the pane contribution ────────────────────────────────────────
+//
+// The SDK shows a pane (`revealPane` / `undismissPane`) but never hides one,
+// so the chip toggles by disposing the pane contribution and registering it
+// again: `ctx.register` returns the disposer, and the tree keeps the pane's
+// spot, so it comes back where it was. Exactly one pane contribution exists
+// at any time.
+
+let DISPLAY = 'docked'
+let disposePane = null
+let paneRegistered = false
+let paneOnScreen = false
+const paneSubs = new Set()
+const emitPane = () => paneSubs.forEach(f => f())
+const setPaneRegistered = value => {
+  if (paneRegistered === value) return
+  paneRegistered = value
+  emitPane()
+}
+
+// What the chip's aria-pressed says: the pane is live and in front (an inactive
+// tab in a shared zone counts as hidden). `paneVisibility` only knows tree
+// panes, and a floating card is never in the tree, so floating answers from the
+// registration itself.
+const panePressed = () => paneRegistered && (DISPLAY === 'floating' || paneOnScreen || !hasPaneVisibility)
+const usePanePressed = () =>
+  useSyncExternalStore(
+    f => (paneSubs.add(f), () => paneSubs.delete(f)),
+    panePressed
+  )
+
+const openInboxPage = () => host.navigate('/inbox')
+
+// The page route, the sidebar row, the ⌘K command and mod+alt+i — kanban's
+// shape, and all four are independent of `display`, so the plugin stays
+// reachable when the status bar is hidden or the pane is off.
+function registerEntryPoints(ctx) {
+  ctx.register({ id: 'page', area: ROUTES_AREA, data: { path: '/inbox' }, render: () => jsx(InboxPane, {}) })
+  ctx.register({
+    id: 'nav',
+    area: SIDEBAR_NAV_AREA,
+    order: 50,
+    data: { codicon: 'inbox', label: 'Inbox', path: '/inbox' }
+  })
+  // One action id in two areas: the palette row names the keybind, so ⌘K shows
+  // the live combo and a rebind moves both.
+  ctx.register({
+    id: 'open',
+    area: PALETTE_AREA,
+    data: {
+      id: 'inbox.open',
+      action: 'inbox.open',
+      label: 'Open Inbox',
+      keywords: ['inbox', 'tasks', 'cards', 'needs you'],
+      run: openInboxPage
+    }
+  })
+  ctx.register({
+    id: 'open',
+    area: KEYBINDS_AREA,
+    data: { id: 'inbox.open', category: 'view', defaults: ['mod+alt+i'], label: 'Open Inbox', run: openInboxPage }
+  })
+}
+
+// docked: the right side panel as it was, without the standing-chrome flag
+// (that one is for the left-edge sessions/Bots tabs: on a right dock it left the
+// zone without a normal tab). floating: the same body as a card above the tree —
+// no tab, no width taken.
+function paneData() {
+  const tabTitle = () => jsx(InboxTabTitle, {})
+  const tabTitleText = () => 'Inbox'
+  return DISPLAY === 'floating'
+    ? { placement: 'floating', anchor: 'bottom-right', width: '320px', height: '70vh', tabTitle, tabTitleText }
+    : { placement: 'right', width: '300px', tabTitle, tabTitleText }
+}
+
+function openPane() {
+  if (!disposePane) {
+    disposePane = pluginCtx.register({ id: 'pane', area: 'panes', title: 'Inbox', data: paneData(), render: () => jsx(InboxPane, {}) })
+    setPaneRegistered(true)
+  }
+  host.revealPane(PANE_ID) // adoption is silent; a press means "show it now"
+}
+
+function hidePane() {
+  if (!disposePane) return
+  const dispose = disposePane
+  disposePane = null
+  dispose()
+  setPaneRegistered(false)
+}
+
+function toggleInboxPane() {
+  // A later SDK may hide panes itself; prefer it over the register/dispose dance.
+  if (typeof host.togglePane === 'function') return host.togglePane(PANE_ID)
+  // Hidden covers both "not registered" and "registered but another tab of its
+  // zone is in front": both mean the press should put the pane on screen.
+  if (panePressed()) hidePane()
+  else openPane()
+}
+
+const showInbox = () => (DISPLAY === 'off' ? openInboxPage() : openPane())
+
+// `display` lives in the manifest's config_schema, which this half cannot read
+// itself: the gateway owns plugin.yaml. The RPC behind Settings ▸ Plugins
+// returns every plugin's schema with its current value, so the mode is read
+// once here — no live swap, a restart is what applies a change. A failed or
+// too-early read falls back to docked.
+async function readDisplay() {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await host.request('plugins.manage', { action: 'list' })
+      const row = (res?.plugins || []).find(p => p.name === ID || p.key === ID)
+      const mode = (row?.settings_schema || []).find(f => f.key === DISPLAY_KEY)?.value
+      return MODES.has(mode) ? mode : 'docked'
+    } catch {
+      await new Promise(resolve => setTimeout(resolve, 300)) // the gateway may still be dialing
+    }
+  }
+  return 'docked'
+}
+
+async function boot(ctx) {
+  DISPLAY = await readDisplay()
+  registerEntryPoints(ctx)
+  if (hasPaneVisibility) {
+    // The app's live answer, mirrored into the chip's store; retired with the plugin.
+    ctx.onDispose(
+      host.paneVisibility(PANE_ID).listen(visible => {
+        paneOnScreen = Boolean(visible)
+        emitPane()
+      })
+    )
+  }
+  if (DISPLAY === 'off') hidePane()
+  else openPane()
+}
+
 // ── status bar + tab badge + notifications ───────────────────────────────
 
 // Everything that needs the user, one number (chip + pane tab badge share it).
@@ -1132,7 +1286,7 @@ function announce(list, { title, one, many, open }) {
   if (!list.length) return
   const single = list.length === 1
   const body = single ? one(list[0]) : many(list.length)
-  const go = () => (single ? open(list[0]) : host.revealPane(PANE_ID))
+  const go = () => (single ? open(list[0]) : showInbox())
   if (typeof document !== 'undefined' && document.hasFocus()) {
     host.notify({ kind: 'info', icon: 'inbox', title, message: body, action: { label: single ? 'Open' : 'Show', onClick: go } })
   } else {
@@ -1155,6 +1309,7 @@ function InboxChip() {
   const a = useAttention()
   const { q, open, cards, waiting, failed } = a
   const count = total(a)
+  const pressed = usePanePressed()
 
   useEffect(() => {
     if (!q.data?.ok || !pluginCtx) return
@@ -1203,9 +1358,14 @@ function InboxChip() {
       type: 'button',
       className: 'ibx-chip',
       'data-active': count > 0 || undefined,
+      // The chip is the count AND the pane's toggle: pressed means "on screen".
+      // With `display: off` there is no pane to toggle, so it is a plain door to
+      // /inbox and carries no pressed state.
+      'aria-pressed': DISPLAY === 'off' ? undefined : pressed,
       onClick: () => {
         tap()
-        host.revealPane(PANE_ID)
+        if (DISPLAY === 'off') openInboxPage()
+        else toggleInboxPane()
         requestAnimationFrame(() => document.querySelector('.ibx-pane')?.focus())
       },
       children: [jsx(Codicon, { name: 'inbox' }), count > 0 && jsx('span', { className: 'ibx-mono', children: count > 99 ? '99+' : count })]
@@ -1291,6 +1451,8 @@ const STYLES = `
 .ibx-chip:hover{background:var(--chrome-action-hover);color:var(--ui-text-primary)}
 .ibx-chip[data-active]{color:var(--ui-text-secondary)}
 .ibx-chip[data-active] .ibx-mono{color:var(--ui-accent)}
+.ibx-chip[aria-pressed=true]{background:var(--chrome-action-hover);color:var(--ui-text-primary)}
+.ibx-chip[aria-pressed=true] .codicon{color:var(--ui-accent)}
 .ibx-chip .codicon{font-size:13px}
 .ibx-task{position:relative;display:flex;align-items:flex-start;gap:10px;padding:5px 8px;border-radius:7px;transition:background 150ms ${EASE}}
 .ibx-task:hover,.ibx-task:focus-within{background:var(--chrome-action-hover)}
@@ -1334,13 +1496,10 @@ export default {
     style.textContent = STYLES
     document.head.append(style)
     ctx.onDispose?.(() => style.remove())
-    ctx.register({
-      id: 'pane',
-      area: 'panes',
-      title: 'Inbox',
-      data: { placement: 'right', width: '300px', hideOnly: true, tabTitle: () => jsx(InboxTabTitle, {}), tabTitleText: () => 'Inbox' },
-      render: () => jsx(InboxPane, {})
-    })
+    // The chip is always mounted: it is the count, the notification owner and
+    // (unless `display: off`) the pane's toggle. The rest is registered once the
+    // one settings read lands — same boot, no live swap.
     ctx.register({ id: 'chip', area: 'statusBar.right', order: 120, render: () => jsx(InboxChip, {}) })
+    void boot(ctx)
   }
 }

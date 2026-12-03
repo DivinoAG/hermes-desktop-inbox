@@ -63,6 +63,15 @@ config_schema:
     type: int
     default: 15
     label: Close items after their card is done (minutes)
+  display:
+    type: str
+    default: docked
+    label: Pane display
+    description: >-
+      docked shows Inbox as a right side panel with a tab; floating shows the same pane as a
+      draggable card at the bottom-right that takes no width; off registers no pane, so the
+      sidebar row, the palette entry and mod+alt+i open the full page at /inbox. Read at
+      startup — restart Hermes Desktop after changing it.
   inbox_dir:
     type: str
     default: ""
