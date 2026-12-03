@@ -1142,9 +1142,10 @@ const usePanePressed = () =>
     panePressed
   )
 
-// The ⌘K command and mod+alt+i. Both reveal the docked pane: there is no page
-// route behind them, so they work with the status bar hidden and nothing can
-// navigate away to a surface that does not exist.
+// The ⌘K command and mod+alt+i. Both toggle the docked pane, the same press
+// semantics as the status-bar chip: there is no page route behind them, so they
+// work with the status bar hidden and nothing can navigate away to a surface
+// that does not exist.
 function registerEntryPoints(ctx) {
   // One action id in two areas: the palette row names the keybind, so ⌘K shows
   // the live combo and a rebind moves both.
@@ -1154,15 +1155,15 @@ function registerEntryPoints(ctx) {
     data: {
       id: 'inbox.open',
       action: 'inbox.open',
-      label: 'Open Inbox',
-      keywords: ['inbox', 'tasks', 'cards', 'needs you'],
-      run: openPane
+      label: 'Toggle Inbox',
+      keywords: ['inbox', 'tasks', 'cards', 'needs you', 'open inbox'],
+      run: toggleInboxPane
     }
   })
   ctx.register({
     id: 'open',
     area: KEYBINDS_AREA,
-    data: { id: 'inbox.open', category: 'view', defaults: ['mod+alt+i'], label: 'Open Inbox', run: openPane }
+    data: { id: 'inbox.open', category: 'view', defaults: ['mod+alt+i'], label: 'Open Inbox', run: toggleInboxPane }
   })
 }
 
