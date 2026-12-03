@@ -114,6 +114,9 @@ function cleanTitle(title) {
 // Snooze hours from the morning_hour / evening_hour settings (sent by the backend as ui.*_hour).
 let HOURS = { morning: 9, evening: 20 }
 
+// Cards under a header per project, from the group_by_project setting (sent as ui.group_by_project).
+let GROUP_BY_PROJECT = true
+
 // Mirrors core.parse_when, but the pane sends the exact timestamp so the shown time is the stored one.
 function snoozeOptions(now = new Date()) {
   const { morning, evening } = HOURS
@@ -438,6 +441,7 @@ function WaitingRow({ s, nav, i }) {
 function CardRow({ card, nav, act, i }) {
   const kind = card.block_kind ? card.block_kind.replace('_', ' ') : 'blocked'
   const what = card.status === 'triage' ? 'Triage' : kind[0].toUpperCase() + kind.slice(1)
+  const board = card.board && card.board !== 'default' && jsx('span', { className: 'ibx-tag', children: card.board }, 'board')
   return jsx(Row, {
     rowKey: cardKey(card),
     i,
@@ -445,11 +449,51 @@ function CardRow({ card, nav, act, i }) {
     iconTone: 'warn',
     iconTip: `Kanban card · ${card.board} · ${card.id}`,
     title: card.title,
-    sub: `${what}${card.reason ? ` · ${card.reason}` : ''}`,
+    sub: [board, `${what}${card.reason ? ` · ${card.reason}` : ''}`],
     time: ago(card.since),
     actions: jsx(IconButton, { label: 'Archive card (e)', icon: 'archive', onClick: () => act.archiveCard(card) }),
     onOpen: () => (card.chat_id ? openChat(card.chat_id) : host.navigate('/kanban')),
     nav
+  })
+}
+
+// Group cards by project name: a group exists only while it has a card, groups are ordered by
+// their newest card, and Unassigned (no project) is always last.
+const UNASSIGNED = 'Unassigned'
+
+function cardGroups(cards) {
+  const by = new Map()
+  for (const card of cards) {
+    const name = card.project || UNASSIGNED
+    let g = by.get(name)
+    if (!g) by.set(name, (g = { name, cards: [], since: 0 }))
+    g.cards.push(card)
+    g.since = Math.max(g.since, card.since || 0)
+  }
+  return [...by.values()].sort((a, b) => (a.name === UNASSIGNED) - (b.name === UNASSIGNED) || b.since - a.since)
+}
+
+// A project header inside "Needs you": the name, the count, and its rows folded or not. It is a
+// row like any other for the keyboard, so j/k walks it and Enter folds it.
+function CardGroupHeader({ name, count, open, onToggle, nav, rowKey }) {
+  const selected = nav.sel === rowKey
+  return jsx('button', {
+    type: 'button',
+    'data-row': rowKey,
+    'data-selected': selected || undefined,
+    tabIndex: selected ? 0 : -1,
+    className: 'ibx-group-head ibx-section-toggle',
+    'aria-expanded': open,
+    onClick: () => {
+      tap()
+      onToggle()
+    },
+    onFocus: () => nav.select(rowKey, false),
+    children: [
+      jsx(Codicon, { name: 'chevron-right', className: 'ibx-caret' }),
+      jsx('span', { className: 'ibx-group-name', children: name }),
+      jsx('span', { className: 'ibx-mono ibx-count', children: count })
+    ]
   })
 }
 
@@ -888,6 +932,7 @@ function InboxPane() {
   const [leaving, setLeaving] = useState(() => new Set())
   const [entering, setEntering] = useState(true)
   const [celebrate, setCelebrate] = useState(false)
+  const [foldedGroups, setFoldedGroups] = useState(() => new Set())
   const rootRef = useRef(null)
 
   const q = useItems(showDone)
@@ -895,6 +940,7 @@ function InboxPane() {
   if (Number.isInteger(q.data?.ui?.morning_hour) && Number.isInteger(q.data?.ui?.evening_hour)) {
     HOURS = { morning: q.data.ui.morning_hour, evening: q.data.ui.evening_hour }
   }
+  if (typeof q.data?.ui?.group_by_project === 'boolean') GROUP_BY_PROJECT = q.data.ui.group_by_project
   const waitingQ = useWaiting()
   const all = q.data?.items || []
   const byNew = (a, b) => (b.unread - a.unread) || (b.started_at || 0) - (a.started_at || 0)
@@ -902,8 +948,19 @@ function InboxPane() {
   const snoozed = all.filter(i => i.wake_at && !i.done).sort((a, b) => a.wake_at - b.wake_at)
   const done = all.filter(i => i.done).sort((a, b) => (b.started_at || 0) - (a.started_at || 0))
   const failed = q.data?.failed_jobs || []
-  const cards = (q.data?.cards || []).filter(c => !pendingCards.has(cardKey(c)))
   const waiting = waitingQ.data || []
+  const cards = (q.data?.cards || []).filter(c => !pendingCards.has(cardKey(c)))
+  // Groups only when there is more than one: a single project (the common case) keeps the flat
+  // list, and a group exists only while it has a card, so no project ever shows an empty header.
+  const groups = GROUP_BY_PROJECT && cards.length ? cardGroups(cards) : []
+  const grouped = groups.length > 1
+  const toggleGroup = name =>
+    setFoldedGroups(s => {
+      const next = new Set(s)
+      if (next.has(name)) next.delete(name)
+      else next.add(name)
+      return next
+    })
   const hook = q.data?.webhook
   const attention = waiting.length + cards.length + failed.length
   const zero = q.isSuccess && q.data?.ok !== false && !open.length && !attention
@@ -944,7 +1001,14 @@ function InboxPane() {
   // Flat order for the keyboard: what blocks you, then the inbox, then folded sections if open.
   const order = [
     ...waiting.map(s => ({ key: `w:${s.id}`, open: () => openChat(s.session_key || s.id) })),
-    ...cards.map(c => ({ key: cardKey(c), open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) })),
+    ...(grouped
+      ? groups.flatMap(g => [
+          { key: `g:${g.name}`, click: true },
+          ...(foldedGroups.has(g.name)
+            ? []
+            : g.cards.map(c => ({ key: cardKey(c), open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) })))
+        ])
+      : cards.map(c => ({ key: cardKey(c), open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) }))),
     ...failed.map(j => ({ key: `f:${j.id}`, click: true })),
     ...open.map(i => ({ key: i.id, open: () => openChat(i.id), done: () => act.current.done(i), snooze: () => setSnoozeFor(i.id) })),
     ...(showSnoozed ? snoozed.map(i => ({ key: i.id, open: () => openChat(i.id), done: () => act.current.wake(i) })) : []),
@@ -1072,7 +1136,22 @@ function InboxPane() {
                 tools: tools('needs'),
                 children: [
                   ...waiting.map(s => jsx(WaitingRow, { s, nav, i: n++ }, `w:${s.id}`)),
-                  ...cards.map(c => jsx(CardRow, { card: c, nav, act: act.current, i: n++ }, cardKey(c))),
+                  ...(grouped
+                    ? groups.flatMap(g => [
+                        jsx(CardGroupHeader, {
+                          key: `g:${g.name}`,
+                          rowKey: `g:${g.name}`,
+                          name: g.name,
+                          count: g.cards.length,
+                          open: !foldedGroups.has(g.name),
+                          onToggle: () => toggleGroup(g.name),
+                          nav
+                        }),
+                        ...(foldedGroups.has(g.name)
+                          ? []
+                          : g.cards.map(c => jsx(CardRow, { card: c, nav, act: act.current, i: n++ }, cardKey(c))))
+                      ])
+                    : cards.map(c => jsx(CardRow, { card: c, nav, act: act.current, i: n++ }, cardKey(c)))),
                   ...failed.map(j => jsx(FailedRow, { job: j, nav, i: n++ }, `f:${j.id}`))
                 ]
               }),
@@ -1353,6 +1432,10 @@ const STYLES = `
 .ibx-caret{font-size:12px!important;margin-left:-3px;transition:transform 200ms ${EASE}}
 .ibx-section-toggle[aria-expanded=true] .ibx-caret{transform:rotate(90deg)}
 .ibx-count{color:var(--ui-text-quaternary)}
+.ibx-group-head{display:flex;align-items:center;gap:6px;height:26px;padding:0 8px;margin-top:4px;font-size:11px;font-weight:600;color:var(--ui-text-tertiary);user-select:none}
+.ibx-group-head[data-selected]{color:var(--ui-text-secondary)}
+.ibx-group-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ibx-tag{display:inline-block;margin-right:6px;padding:0 4px;border-radius:4px;font-family:var(--font-mono,monospace);font-size:10px;line-height:15px;color:var(--ui-text-secondary);background:var(--chrome-action-hover)}
 .ibx-collapse{display:grid;grid-template-rows:1fr;transition:grid-template-rows ${LEAVE_MS}ms ${EASE},opacity ${LEAVE_MS}ms ${EASE},transform ${LEAVE_MS}ms ${EASE}}
 .ibx-collapse>div{min-height:0;overflow:hidden}
 .ibx-collapse[data-leaving]{grid-template-rows:0fr;opacity:0;transform:translateX(12px);pointer-events:none}

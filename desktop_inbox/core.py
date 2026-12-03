@@ -270,16 +270,34 @@ def board_dbs() -> list[tuple[str, Path]]:
     return [(slug, p) for slug, p in boards if p.exists()]
 
 
+def project_names() -> dict[str, str]:
+    """Project id -> display name, read-only from projects.db. Missing file or table is {}."""
+    try:
+        with _ro_conn(settings.hermes_home() / "projects.db") as conn:
+            rows = conn.execute(
+                "SELECT id, name, slug FROM projects WHERE COALESCE(archived, 0) = 0").fetchall()
+    except Exception:  # a fresh home has no projects.db
+        return {}
+    names = {}
+    for r in rows:
+        label = r["name"] or r["slug"]
+        if r["id"] and label:
+            names[r["id"]] = label
+    return names
+
+
 def attention_cards() -> list[dict]:
     """Blocked / triage cards on every board, each linked to the Desktop chat that subscribed to
     it (the chat that created it), so the pane opens THAT chat."""
     out = []
+    names = project_names()  # once per invocation, not per row
     marks = ",".join("?" * len(ATTENTION_STATUSES))
     for board, path in board_dbs():
         try:
             with _ro_conn(path) as conn:
                 rows = conn.execute(
-                    f"SELECT id, title, status, assignee, block_kind, created_at FROM tasks WHERE status IN ({marks})",
+                    f"SELECT id, title, status, assignee, block_kind, created_at, project_id"
+                    f" FROM tasks WHERE status IN ({marks})",
                     ATTENTION_STATUSES).fetchall()
                 for t in rows:
                     ev = conn.execute(
@@ -299,6 +317,7 @@ def attention_cards() -> list[dict]:
                     out.append({
                         "id": t["id"], "board": board, "title": t["title"], "status": t["status"],
                         "block_kind": t["block_kind"], "assignee": t["assignee"],
+                        "project": names.get(t["project_id"] or "", ""),
                         "reason": " ".join(reason.split())[:300],
                         "since": (ev["created_at"] if ev else None) or t["created_at"],
                         "chat_id": sub["chat_id"] if sub else None,

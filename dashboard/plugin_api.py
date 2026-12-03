@@ -25,6 +25,7 @@ def _ui() -> dict:
         "done_days": int(settings.get("done_days", 7)),
         "morning_hour": int(settings.get("morning_hour", 9)),
         "evening_hour": int(settings.get("evening_hour", 20)),
+        "group_by_project": bool(settings.get("group_by_project", True)),
     }
 
 

@@ -167,6 +167,7 @@ plugins:
 | `morning_hour` | int | `9` | Hour for "tomorrow", "next week" and weekday snoozes. |
 | `evening_hour` | int | `20` | Hour for the "evening" snooze. |
 | `settle_after_minutes` | int | `15` | Minutes after its card is done before an item closes itself. |
+| `group_by_project` | bool | `true` | Group the cards that need you under a header per project. |
 | `inbox_dir` | str | `""` | Folder that groups the items as a Desktop project. Empty means `HERMES_HOME/inbox`. |
 | `webhook_enabled` | bool | `false` | Start the webhook listener on 127.0.0.1. |
 | `webhook_port` | int | `8788` | Port of the webhook listener. |

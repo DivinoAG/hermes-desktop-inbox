@@ -63,6 +63,13 @@ config_schema:
     type: int
     default: 15
     label: Close items after their card is done (minutes)
+  group_by_project:
+    type: bool
+    default: true
+    label: Group cards by project
+    description: >-
+      Group the cards that need you under a header per project. A project with no cards is
+      never shown, and the empty pane looks the same as before.
   inbox_dir:
     type: str
     default: ""
