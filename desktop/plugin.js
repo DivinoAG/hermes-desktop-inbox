@@ -1191,8 +1191,11 @@ function registerEntryPoints(ctx) {
 function paneData() {
   const tabTitle = () => jsx(InboxTabTitle, {})
   const tabTitleText = () => 'Inbox'
+  // `height` is an authored px length, not CSS: floatingPx() runs parseFloat and
+  // ignores the unit, so '70vh' would size the card to 70 px. 640px stands in for
+  // ~70% of a laptop viewport.
   return DISPLAY === 'floating'
-    ? { placement: 'floating', anchor: 'bottom-right', width: '320px', height: '70vh', tabTitle, tabTitleText }
+    ? { placement: 'floating', anchor: 'bottom-right', width: '320px', height: '640px', tabTitle, tabTitleText }
     : { placement: 'right', width: '300px', tabTitle, tabTitleText }
 }
 
@@ -1242,6 +1245,10 @@ async function readDisplay() {
   return 'docked'
 }
 
+// The chip mounts before this read lands, so a press in the first few hundred ms
+// sees DISPLAY 'docked': it registers a docked pane that stays docked until the
+// next hide/show if the resolved mode turns out to be floating, and boot disposes
+// it if the mode is off. Self-correcting on the next press; not worth a gate.
 async function boot(ctx) {
   DISPLAY = await readDisplay()
   registerEntryPoints(ctx)
