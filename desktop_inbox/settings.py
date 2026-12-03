@@ -44,8 +44,13 @@ def hermes_home() -> Path:
 @lru_cache(maxsize=1)
 def schema_defaults() -> dict:
     try:
-        import yaml
-        manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text()) or {}
+        # Hermes ships its own loader; PyYAML is not a Hermes dependency, and importing it
+        # blindly made every default vanish on installs without it (silent KeyError later).
+        try:
+            from hermes_yaml import safe_load
+        except ModuleNotFoundError:
+            from yaml import safe_load
+        manifest = safe_load((PLUGIN_DIR / "plugin.yaml").read_text()) or {}
     except Exception:
         return {}
     return {k: (v or {}).get("default") for k, v in (manifest.get("config_schema") or {}).items()
