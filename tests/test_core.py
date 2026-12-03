@@ -379,5 +379,66 @@ class TaskTests(unittest.TestCase):
             core.tasks_call({"op": "drop-table"})
 
 
+class ProjectGroupingTests(unittest.TestCase):
+    """F1: every attention row carries its project name, resolved read-only from projects.db."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.patch = mock.patch.object(settings, "hermes_home", return_value=self.home)
+        self.patch.start()
+        self._kanban_db()
+        self._projects_db({"p_one": "alacrine"})
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def _kanban_db(self):
+        import sqlite3
+        conn = sqlite3.connect(self.home / "kanban.db")
+        conn.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,"
+            " created_at INTEGER NOT NULL, project_id TEXT, assignee TEXT, block_kind TEXT);"
+            "CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT,"
+            " run_id INTEGER, kind TEXT, payload TEXT, created_at INTEGER);"
+            "CREATE TABLE kanban_notify_subs (task_id TEXT, platform TEXT, chat_id TEXT,"
+            " thread_id TEXT DEFAULT '', created_at INTEGER);"
+        )
+        conn.executemany(
+            "INSERT INTO tasks (id, title, status, created_at, project_id) VALUES (?, ?, ?, ?, ?)",
+            [("a", "Known project", "blocked", 10, "p_one"),
+             ("b", "Gone project", "blocked", 20, "p_missing"),
+             ("c", "No project", "triage", 30, None)])
+        conn.commit()
+        conn.close()
+
+    def _projects_db(self, mapping):
+        import sqlite3
+        conn = sqlite3.connect(self.home / "projects.db")
+        conn.execute("CREATE TABLE projects (id TEXT PRIMARY KEY, slug TEXT, name TEXT,"
+                     " board_slug TEXT, archived INTEGER DEFAULT 0)")
+        conn.executemany("INSERT INTO projects (id, name) VALUES (?, ?)", mapping.items())
+        conn.commit()
+        conn.close()
+
+    def test_project_names_reads_projects_db(self):
+        self.assertEqual(core.project_names(), {"p_one": "alacrine"})
+
+    def test_missing_projects_db_is_empty(self):
+        (self.home / "projects.db").unlink()
+        self.assertEqual(core.project_names(), {})
+
+    def test_cards_carry_their_project_name(self):
+        rows = {r["id"]: r for r in core.attention_cards()}
+        self.assertEqual(rows["a"]["project"], "alacrine")
+        self.assertEqual(rows["b"]["project"], "")  # unknown id: not invented
+        self.assertEqual(rows["c"]["project"], "")
+
+    def test_group_by_project_setting_is_on_by_default(self):
+        with with_settings():
+            self.assertTrue(settings.load()["group_by_project"])
+
+
 if __name__ == "__main__":
     unittest.main()
