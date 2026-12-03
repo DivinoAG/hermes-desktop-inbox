@@ -1194,9 +1194,12 @@ function paneData() {
   // `height` is an authored px length, not CSS: floatingPx() runs parseFloat and
   // ignores the unit, so '70vh' would size the card to 70 px. 640px stands in for
   // ~70% of a laptop viewport.
+  // `uncloseable`: a single-pane plugin's ✕ runs setPluginEnabled(false) and takes
+  // the chip, the sidebar row and the palette command with it. The chip is the close.
+  const chrome = { tabTitle, tabTitleText, uncloseable: true }
   return DISPLAY === 'floating'
-    ? { placement: 'floating', anchor: 'bottom-right', width: '320px', height: '640px', tabTitle, tabTitleText }
-    : { placement: 'right', width: '300px', tabTitle, tabTitleText }
+    ? { placement: 'floating', anchor: 'bottom-right', width: '320px', height: '640px', ...chrome }
+    : { placement: 'right', width: '300px', ...chrome }
 }
 
 function openPane() {
