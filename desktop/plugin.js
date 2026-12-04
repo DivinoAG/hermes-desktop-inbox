@@ -53,7 +53,12 @@ let TYPES = BUILTIN_TYPES
 let pluginCtx = null
 
 const rest = (path, opts) => pluginCtx.rest(path, opts)
-const fetchItems = all => rest(`/items?all=${all ? 1 : 0}`)
+async function fetchItems(all) {
+  const startedAt = Date.now()
+  const data = await rest(`/items?all=${all ? 1 : 0}`)
+  settlePendingCards(data?.cards, startedAt)
+  return data
+}
 const refresh = () => queryClient.invalidateQueries({ queryKey: [ID] })
 const openChat = id => id && host.openSession(id, { intent: 'tab' })
 const tap = () => haptic('tap')
@@ -169,8 +174,32 @@ function restoreItem(item, patch) {
 
 // Cards have no un-archive, so archiving waits out the undo window before it reaches the server.
 // Module scope: a pending archive survives the pane re-rendering or closing.
-const pendingCards = new Map()
+//
+// The filter outlives the call that removes the card. It lifts only when a fetch that started
+// after the archive reached the server comes back without the card — or when the poll window runs
+// out, or the call fails. Dropping it when the call returned (as before) let any render landing
+// before the confirming refetch repaint the row, header included: opening "Done" did exactly that
+// for one frame.
+const pendingCards = new Map() // key -> { timer, sentAt }
 const cardKey = c => `${c.board}:${c.id}`
+
+function dropPendingCard(key) {
+  const entry = pendingCards.get(key)
+  if (!entry) return
+  clearTimeout(entry.timer)
+  pendingCards.delete(key)
+}
+
+// Every fetched card list passes through here with the time its fetch started, so a card the user
+// removed stays hidden until the server's own answer agrees it is gone. A list from a fetch that
+// began before the archive was even sent still carries the card and settles nothing.
+function settlePendingCards(cards, startedAt) {
+  if (!Array.isArray(cards)) return
+  const live = new Set(cards.map(cardKey))
+  for (const [key, entry] of pendingCards) {
+    if (entry.sentAt != null && startedAt >= entry.sentAt && !live.has(key)) dropPendingCard(key)
+  }
+}
 
 // ── undo toast (one at a time) ───────────────────────────────────────────
 
@@ -249,15 +278,22 @@ function makeActions(leave) {
       tap()
       const key = cardKey(card)
       leave(key, () => {
-        pendingCards.set(key, setTimeout(() => {
-          pendingCards.delete(key)
-          post('/archive-card', { id: card.id, board: card.board })
-        }, UNDO_MS - LEAVE_MS))
+        // Entry set before the render that ends the leave animation, so the row never reappears
+        // between the local hide and the server confirming it.
+        const entry = { sentAt: null, timer: null }
+        entry.timer = setTimeout(() => {
+          entry.sentAt = Date.now()
+          // A poll later the card still being listed means it never left the board: stop hiding it.
+          entry.timer = setTimeout(() => dropPendingCard(key), POLL_MS)
+          post('/archive-card', { id: card.id, board: card.board }).then(res => {
+            if (!res?.ok) dropPendingCard(key)
+          })
+        }, UNDO_MS - LEAVE_MS)
+        pendingCards.set(key, entry)
         refresh()
       })
       showUndo(`Card archived · ${card.title}`, () => {
-        clearTimeout(pendingCards.get(key))
-        pendingCards.delete(key)
+        dropPendingCard(key)
         refresh()
       }, key)
     }
@@ -924,6 +960,15 @@ function TasksSection() {
 
 // ── the pane ─────────────────────────────────────────────────────────────
 
+// The footer follows the selected row and advertises only the keys that row has. Snooze is an
+// inbox-item action: a card row opens and archives, a project header folds. Offering `s` there was
+// a hint for a silent no-op, which reads as a broken pane.
+const HINTS = {
+  default: ['j k move', ' · ', '↵ open', ' · ', 'e done', ' · ', 's snooze', ' · ', 'z undo'],
+  card: ['j k move', ' · ', '↵ open', ' · ', 'e archive', ' · ', 'z undo'],
+  group: ['↵ fold']
+}
+
 function InboxPane() {
   const [showDone, setShowDone] = useState(false)
   const [showSnoozed, setShowSnoozed] = useState(false)
@@ -999,20 +1044,21 @@ function InboxPane() {
   act.current ??= makeActions(leave)
 
   // Flat order for the keyboard: what blocks you, then the inbox, then folded sections if open.
+  // `kind` is what the footer and the key handlers read: a row may only offer the keys it has.
   const order = [
-    ...waiting.map(s => ({ key: `w:${s.id}`, open: () => openChat(s.session_key || s.id) })),
+    ...waiting.map(s => ({ key: `w:${s.id}`, kind: 'waiting', open: () => openChat(s.session_key || s.id) })),
     ...(grouped
       ? groups.flatMap(g => [
-          { key: `g:${g.name}`, click: true },
+          { key: `g:${g.name}`, kind: 'group', click: true },
           ...(foldedGroups.has(g.name)
             ? []
-            : g.cards.map(c => ({ key: cardKey(c), open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) })))
+            : g.cards.map(c => ({ key: cardKey(c), kind: 'card', open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) })))
         ])
-      : cards.map(c => ({ key: cardKey(c), open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) }))),
-    ...failed.map(j => ({ key: `f:${j.id}`, click: true })),
-    ...open.map(i => ({ key: i.id, open: () => openChat(i.id), done: () => act.current.done(i), snooze: () => setSnoozeFor(i.id) })),
-    ...(showSnoozed ? snoozed.map(i => ({ key: i.id, open: () => openChat(i.id), done: () => act.current.wake(i) })) : []),
-    ...(showDone ? done.map(i => ({ key: i.id, open: () => openChat(i.id), done: () => act.current.reopen(i) })) : [])
+      : cards.map(c => ({ key: cardKey(c), kind: 'card', open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) }))),
+    ...failed.map(j => ({ key: `f:${j.id}`, kind: 'failed', click: true })),
+    ...open.map(i => ({ key: i.id, kind: 'item', open: () => openChat(i.id), done: () => act.current.done(i), snooze: () => setSnoozeFor(i.id) })),
+    ...(showSnoozed ? snoozed.map(i => ({ key: i.id, kind: 'item', open: () => openChat(i.id), done: () => act.current.wake(i) })) : []),
+    ...(showDone ? done.map(i => ({ key: i.id, kind: 'item', open: () => openChat(i.id), done: () => act.current.reopen(i) })) : [])
   ].filter(r => !leaving.has(r.key))
 
   const focusRow = key => {
@@ -1070,12 +1116,22 @@ function InboxPane() {
       nav.select(n.key)
     }
     const k = e.key
+    const openRow = r =>
+      r.click
+        ? rootRef.current?.querySelector(`[data-row="${CSS.escape(r.key)}"]`)?.click()
+        : r.open?.()
+    // A project header folds and nothing else. It is selected like any other row, so the guard
+    // sits on the row kind, not on which methods a header row happens to carry: Enter toggles it,
+    // and the action keys stop here so no handler downstream can act on a header.
+    const header = row?.kind === 'group'
     if (k === 'j' || k === 'ArrowDown') move(1)
     else if (k === 'k' || k === 'ArrowUp') move(-1)
-    else if ((k === 'Enter' || k === 'o') && row) {
-      if (row.click) rootRef.current?.querySelector(`[data-row="${CSS.escape(row.key)}"]`)?.click()
-      else row.open?.()
-    } else if (k === 'e' && row?.done) row.done()
+    else if (header && k === 'Enter') openRow(row)
+    else if (header && (k === 'o' || k === 'e' || k === 's')) {
+      e.preventDefault()
+      return
+    } else if ((k === 'Enter' || k === 'o') && row) openRow(row)
+    else if (k === 'e' && row?.done) row.done()
     else if (k === 's' && row?.snooze) row.snooze()
     else if (k === 'z') undo()
     else if (k === 'Escape') rootRef.current?.focus()
@@ -1185,7 +1241,7 @@ function InboxPane() {
       }),
       jsxs('footer', {
         className: 'ibx-keys ibx-mono',
-        children: ['j k move', ' · ', '↵ open', ' · ', 'e done', ' · ', 's snooze', ' · ', 'z undo']
+        children: HINTS[order[selIndex]?.kind] || HINTS.default
       }),
       jsx(UndoToast, { onUndo: undo })
     ]
