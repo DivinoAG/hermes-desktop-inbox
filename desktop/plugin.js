@@ -485,12 +485,15 @@ function WaitingRow({ s, nav, i }) {
 // popover's *Open chat*) opens the conversation, so the keyboard path never pays for a popover it
 // did not ask for. The popover is a Radix popover portaled out of the 300 px column, so it escapes
 // the dock and stays inside the window on the last row of a long list.
+// A card with no chat has nothing to open: the popover itself is its primary action, so Enter lands
+// here too and *Open chat* is not rendered at all.
 function CardRow({ card, nav, act, i, detail, onDetailChange }) {
   const kind = card.block_kind ? card.block_kind.replace('_', ' ') : 'blocked'
   const what = card.status === 'triage' ? 'Triage' : kind[0].toUpperCase() + kind.slice(1)
   const board = card.board && card.board !== 'default' && jsx('span', { className: 'ibx-tag', children: card.board }, 'board')
   const key = cardKey(card)
-  const openCard = () => (card.chat_id ? openChat(card.chat_id) : host.navigate('/kanban'))
+  // No chat, no open target: this row's action is its own popover, never a trip to the board.
+  const openCard = () => (card.chat_id ? openChat(card.chat_id) : onDetailChange(key))
   // Radix needs a DOM node to anchor on, and Esc must put the caret back on the row itself.
   const anchor = useRef(null)
   const focusRow = () =>
@@ -537,7 +540,11 @@ function CardRow({ card, nav, act, i, detail, onDetailChange }) {
           e.preventDefault() // not the anchor: back to the row, where j/k/e live
           focusRow()
         },
-        children: jsx(CardDetail, { card, onOpenChat: () => { onDetailChange(null); openCard() } })
+        // `null` when the card has no chat: CardDetail then renders no *Open chat* action.
+        children: jsx(CardDetail, {
+          card,
+          onOpenChat: card.chat_id ? () => { onDetailChange(null); openCard() } : null
+        })
       }, 'detail')
     ]
   })
@@ -654,7 +661,8 @@ function CardDetail({ card, onOpenChat }) {
       jsxs('div', {
         className: 'ibx-detail-actions',
         children: [
-          action('chat', 'comment-discussion', 'Open chat', onOpenChat),
+          // A card with no chat has nothing to open, so the action is not rendered at all.
+          onOpenChat && action('chat', 'comment-discussion', 'Open chat', onOpenChat),
           // Only when the folder is still there: the backend answers `workspace_exists`, the
           // renderer has no filesystem of its own.
           shown.workspace_exists && action('folder', 'folder-opened', 'Open folder', reveal),
@@ -1137,7 +1145,8 @@ function TasksSection() {
 // a hint for a silent no-op, which reads as a broken pane.
 const HINTS = {
   default: ['j k move', ' · ', '↵ open', ' · ', 'e done', ' · ', 's snooze', ' · ', 'z undo'],
-  // A card has a details popover of its own: Space shows it, Enter still opens the chat.
+  // A card has a details popover of its own: Space shows it, Enter opens the chat when the card has
+  // one and the same popover when it has none.
   card: ['j k move', ' · ', 'space details', ' · ', '↵ open', ' · ', 'e archive', ' · ', 'z undo'],
   group: ['↵ fold']
 }
@@ -1224,7 +1233,9 @@ function InboxPane() {
     key: cardKey(c),
     kind: 'card',
     detail: true,
-    open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')),
+    // A card with no chat opens its own popover on Enter, the same as Space: the board is where the
+    // user would have to hunt for the card they are already looking at.
+    open: c.chat_id ? () => openChat(c.chat_id) : () => setDetail(cardKey(c)),
     done: () => act.current.archiveCard(c)
   })
   const order = [
@@ -1613,7 +1624,8 @@ function InboxChip() {
       title: 'A card needs you',
       one: c => `${c.status === 'triage' ? 'Triage' : 'Blocked'}: ${c.title}`,
       many: n => `${n} cards need you`,
-      open: c => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban'))
+      // No chat to land in: reveal the pane, where that card row and its details live.
+      open: c => (c.chat_id ? openChat(c.chat_id) : openPane())
     })
 
     // Snooze wake-up: an item that was snoozed and now is open again gets its own notice,
@@ -1712,12 +1724,21 @@ const STYLES = `
 .ibx-menu-key{font-family:var(--font-mono,monospace);font-size:10px;width:10px;color:var(--ui-text-quaternary)}
 .ibx-detail-anchor{display:block;outline:none}
 /* The card details popover: portaled out of the 300 px dock, so it gets its own width and
-   scrolls its body instead of the list. */
-.ibx-detail.ibx-detail{width:min(420px,calc(100vw - 24px));max-height:min(70vh,560px);overflow:auto;padding:12px 13px 11px;font-size:12.5px;line-height:18px}
-.ibx-detail-in{display:flex;flex-direction:column;gap:9px}
-.ibx-detail-head{display:flex;flex-direction:column;gap:2px}
+   scrolls its body instead of the list. It never scrolls sideways: content wider than the panel
+   is wrapped, and a horizontal scrollbar here only ever revealed the popover's own caret arrow
+   (see the rule below) sliding in from the clipped edge. */
+.ibx-detail.ibx-detail{width:min(420px,calc(100vw - 24px));max-height:min(70vh,560px);overflow-y:auto;overflow-x: hidden;padding:12px 13px 11px;font-size:12.5px;line-height:18px}
+/* The caret Radix draws to point at the row is a child of this content, anchored half outside the
+   border. With side 'left' that is the right edge, so it added ~8 px of scrollable overflow to a
+   panel that must never scroll on X — the ✕-shaped thing the owner saw. An affordance drawn outside
+   the visible panel cannot be reached from inside it, so the caret goes, not the border. */
+.ibx-detail [data-radix-popper-arrow]{display:none}
+.ibx-detail-in{display:flex;flex-direction:column;gap:9px;min-width:0}
+.ibx-detail-head{display:flex;flex-direction:column;gap:2px;min-width:0}
 .ibx-detail-title{font-size:13px;font-weight:600;line-height:18px;color:var(--ui-text-primary);overflow-wrap:anywhere}
-.ibx-detail-body{max-height:220px;overflow:auto;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+.ibx-detail-body{max-height:220px;overflow-y:auto;overflow-x: hidden;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+/* A code block keeps its own horizontal scroll rather than being clipped by the panel's. */
+.ibx-detail-body pre{max-width:100%;overflow-x:auto}
 .ibx-detail-note{font-size:12px;color:var(--ui-text-quaternary);font-style:italic}
 .ibx-detail-note[data-tone=err]{color:var(--dt-destructive,#D14D41);font-style:normal}
 .ibx-detail-block{display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--ui-stroke-secondary)}
@@ -1725,10 +1746,14 @@ const STYLES = `
 .ibx-detail-comment{display:flex;flex-direction:column;gap:2px}
 .ibx-detail-who{display:flex;align-items:baseline;gap:6px;font-weight:600;color:var(--ui-text-secondary)}
 .ibx-detail-text{color:var(--ui-text-tertiary);overflow-wrap:anywhere}
-.ibx-detail-file{display:flex;align-items:center;gap:6px;color:var(--ui-text-secondary)}
-.ibx-detail-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.ibx-detail-actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:9px;border-top:1px solid var(--ui-stroke-secondary)}
-.ibx-detail-action{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border-radius:6px;font-size:12px;color:var(--ui-text-secondary);background:var(--chrome-action-hover);transition:background 150ms ${EASE},color 150ms ${EASE},transform 120ms ${EASE}}
+.ibx-detail-file{display:flex;align-items:flex-start;gap:6px;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+/* The whole filename wraps instead of being cut: it is what the row is about, and a wrapped name
+   cannot widen the panel. The icon and the size stay on the first line. */
+.ibx-detail-file>.codicon{flex-shrink:0;margin-top:1px}
+.ibx-detail-file>.ibx-mono{flex-shrink:0}
+.ibx-detail-name{min-width:0;flex:1}
+.ibx-detail-actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:9px;border-top:1px solid var(--ui-stroke-secondary);overflow-wrap:anywhere}
+.ibx-detail-action{display:inline-flex;align-items:center;gap:5px;min-height:26px;max-width:100%;padding:0 9px;border-radius:6px;font-size:12px;color:var(--ui-text-secondary);background:var(--chrome-action-hover);transition:background 150ms ${EASE},color 150ms ${EASE},transform 120ms ${EASE}}
 .ibx-detail-action:hover{color:var(--ui-text-primary);background:var(--ui-control-hover-background,var(--chrome-action-hover))}
 .ibx-detail-action:active{transform:scale(.96)}
 .ibx-detail-action .codicon{font-size:13px}
