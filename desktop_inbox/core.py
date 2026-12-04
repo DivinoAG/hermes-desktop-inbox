@@ -18,6 +18,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -261,6 +262,11 @@ def _inbox_failure_in_last_output(job_id: str | None) -> str:
 # ── kanban cards that need the user ──────────────────────────────────────
 
 ATTENTION_STATUSES = ("blocked", "triage")
+# Above this many attention cards on one board the list drops the heavy fields and the pane's
+# popover fetches the single card instead (a 50-card board must not ship 50 bodies plus comments).
+CARD_DETAIL_LIMIT = 50
+BODY_MAX = 8192
+COMMENTS_SHOWN = 3
 
 
 def board_dbs() -> list[tuple[str, Path]]:
@@ -286,27 +292,151 @@ def project_names() -> dict[str, str]:
     return names
 
 
+def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    """Column names of `table`, or an empty set when the table does not exist. Older boards (and
+    fixture databases) carry a narrower `tasks` row, so every detail read below is column-aware."""
+    try:
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    except sqlite3.Error:
+        return set()
+
+
+def _has_columns(conn: sqlite3.Connection, table: str, *needed: str) -> bool:
+    """True when `table` exists with all of `needed`. One query costs less than a board that
+    disappears from the pane because one optional table is shaped differently."""
+    cols = _table_columns(conn, table)
+    return bool(cols) and all(col in cols for col in needed)
+
+
+def _card_bodies(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
+    """id -> body capped at BODY_MAX, one query for the whole board."""
+    if not ids or not _has_columns(conn, "tasks", "id", "body"):
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(f"SELECT id, body FROM tasks WHERE id IN ({marks})", ids).fetchall()
+    return {r["id"]: (r["body"] or "")[:BODY_MAX] for r in rows}
+
+
+def _card_comments(conn: sqlite3.Connection, ids: list[str]) -> dict[str, list[dict]]:
+    """Newest COMMENTS_SHOWN comments per card, newest first — one query for the whole board."""
+    if not ids or not _has_columns(conn, "task_comments", "task_id", "author", "body", "created_at"):
+        return {}
+    marks = ",".join("?" * len(ids))
+    in_ids = f"task_comments WHERE task_id IN ({marks})"
+    try:  # rank in SQLite so a card with 200 comments still costs three rows
+        rows = conn.execute(
+            "SELECT task_id, author, body, created_at FROM ("
+            "SELECT task_id, author, body, created_at, ROW_NUMBER() OVER ("
+            f"PARTITION BY task_id ORDER BY created_at DESC, id DESC) AS n FROM {in_ids}) "
+            f"WHERE n <= {COMMENTS_SHOWN}", ids).fetchall()
+    except sqlite3.OperationalError:  # no window functions: read them ordered and slice here
+        rows = conn.execute(
+            f"SELECT task_id, author, body, created_at FROM {in_ids} ORDER BY created_at DESC, id DESC",
+            ids).fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        bucket = out.setdefault(r["task_id"], [])
+        if len(bucket) < COMMENTS_SHOWN:
+            bucket.append({"author": r["author"], "body": r["body"], "created_at": r["created_at"]})
+    return out
+
+
+def _card_attachments(conn: sqlite3.Connection, ids: list[str]) -> dict[str, list[dict]]:
+    """id / filename / size per card. `stored_path` stays server-side."""
+    if not ids or not _has_columns(conn, "task_attachments", "id", "task_id", "filename", "size"):
+        return {}
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT id, task_id, filename, size FROM task_attachments WHERE task_id IN ({marks}) ORDER BY id",
+        ids).fetchall()
+    out: dict[str, list[dict]] = {}
+    for r in rows:
+        out.setdefault(r["task_id"], []).append({"id": r["id"], "filename": r["filename"], "size": r["size"]})
+    return out
+
+
+def _workspace_fields(path_text: str) -> dict:
+    """`workspace_path` plus whether that directory still exists, so the pane shows *Open folder*
+    only when there is something to open (the renderer has no filesystem of its own)."""
+    path_text = path_text or ""
+    return {"workspace_path": path_text, "workspace_exists": bool(path_text) and os.path.isdir(path_text)}
+
+
+def _card_events(conn: sqlite3.Connection, ids: list[str]) -> dict[str, dict]:
+    """The latest blocking/specifying event per card, one query for the whole board (it used to be
+    one query per card, which is what made a 50-card board slow)."""
+    if not ids or not _has_columns(conn, "task_events", "task_id", "kind", "payload", "created_at"):
+        return {}
+    marks = ",".join("?" * len(ids))
+    where = ("FROM task_events WHERE task_id IN (" + marks + ") "
+             "AND kind IN ('blocked','block_loop_detected','specified','created')")
+    try:
+        rows = conn.execute(
+            "SELECT task_id, kind, payload, created_at FROM ("
+            "SELECT task_id, kind, payload, created_at, ROW_NUMBER() OVER ("
+            f"PARTITION BY task_id ORDER BY id DESC) AS n {where}) WHERE n = 1", ids).fetchall()
+    except sqlite3.OperationalError:  # no window functions: newest first, first one per card wins
+        try:
+            rows = conn.execute(f"SELECT task_id, kind, payload, created_at {where} ORDER BY id DESC", ids).fetchall()
+        except sqlite3.Error:
+            return {}
+    out: dict[str, dict] = {}
+    for r in rows:
+        if r["task_id"] not in out:
+            out[r["task_id"]] = {"kind": r["kind"], "payload": r["payload"], "created_at": r["created_at"]}
+    return out
+
+
+def _card_subs(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
+    """The newest local chat subscribed to each card, one query for the whole board."""
+    if not ids or not _has_columns(conn, "kanban_notify_subs", "task_id", "platform", "chat_id"):
+        return {}
+    marks = ",".join("?" * len(ids))
+    where = f"FROM kanban_notify_subs WHERE task_id IN ({marks}) AND platform = 'local'"
+    try:
+        rows = conn.execute(
+            "SELECT task_id, chat_id FROM ("
+            "SELECT task_id, chat_id, ROW_NUMBER() OVER ("
+            f"PARTITION BY task_id ORDER BY rowid DESC) AS n {where}) WHERE n = 1", ids).fetchall()
+    except sqlite3.OperationalError:  # no window functions: newest first, first one per card wins
+        try:
+            rows = conn.execute(f"SELECT task_id, chat_id {where} ORDER BY rowid DESC", ids).fetchall()
+        except sqlite3.Error:
+            return {}
+    out: dict[str, str] = {}
+    for r in rows:
+        out.setdefault(r["task_id"], r["chat_id"])
+    return out
+
+
 def attention_cards() -> list[dict]:
     """Blocked / triage cards on every board, each linked to the Desktop chat that subscribed to
-    it (the chat that created it), so the pane opens THAT chat."""
+    it (the chat that created it), so the pane opens THAT chat.
+
+    Rows also carry what the pane's popover shows: `body`, the newest three `comments`,
+    `attachments` and `workspace_path`. All of it comes from the board connection already open
+    here, one `IN (...)` fetch per board, never a query per card."""
     out = []
     names = project_names()  # once per invocation, not per row
     marks = ",".join("?" * len(ATTENTION_STATUSES))
     for board, path in board_dbs():
         try:
             with _ro_conn(path) as conn:
+                cols = _table_columns(conn, "tasks")
+                ws = "workspace_path" if "workspace_path" in cols else "'' AS workspace_path"
                 rows = conn.execute(
-                    f"SELECT id, title, status, assignee, block_kind, created_at, project_id"
+                    f"SELECT id, title, status, assignee, block_kind, created_at, project_id, {ws}"
                     f" FROM tasks WHERE status IN ({marks})",
                     ATTENTION_STATUSES).fetchall()
+                ids = [t["id"] for t in rows]
+                light = len(rows) > CARD_DETAIL_LIMIT  # over the cap: the popover fetches one card
+                bodies = {} if light else _card_bodies(conn, ids)
+                comments = {} if light else _card_comments(conn, ids)
+                attachments = _card_attachments(conn, ids)
+                events = _card_events(conn, ids)
+                subs = _card_subs(conn, ids)
                 for t in rows:
-                    ev = conn.execute(
-                        "SELECT kind, payload, created_at FROM task_events WHERE task_id = ? "
-                        "AND kind IN ('blocked','block_loop_detected','specified','created') ORDER BY id DESC LIMIT 1",
-                        (t["id"],)).fetchone()
-                    sub = conn.execute(
-                        "SELECT chat_id FROM kanban_notify_subs WHERE task_id = ? AND platform = 'local' "
-                        "ORDER BY rowid DESC LIMIT 1", (t["id"],)).fetchone()
+                    ev = events.get(t["id"])
                     reason = ""
                     if ev and ev["payload"]:
                         try:
@@ -320,11 +450,59 @@ def attention_cards() -> list[dict]:
                         "project": names.get(t["project_id"] or "", ""),
                         "reason": " ".join(reason.split())[:300],
                         "since": (ev["created_at"] if ev else None) or t["created_at"],
-                        "chat_id": sub["chat_id"] if sub else None,
+                        "chat_id": subs.get(t["id"]),
+                        "body": bodies.get(t["id"], ""),
+                        "comments": comments.get(t["id"], []),
+                        "attachments": attachments.get(t["id"], []),
+                        **_workspace_fields(t["workspace_path"]),
                     })
         except Exception:
             continue
     return sorted(out, key=lambda c: c["since"] or 0, reverse=True)
+
+
+def card_detail(board: str, task_id: str) -> dict:
+    """One card's detail for the pane's popover: the same shape a row carries, read on demand when
+    the board is over CARD_DETAIL_LIMIT. Nothing is written and no path leaves the server."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", board or "") or not re.fullmatch(r"[A-Za-z0-9._-]+", task_id or ""):
+        return {"ok": False, "error": "bad board or card id"}
+    path = dict(board_dbs()).get(board)
+    if path is None:
+        return {"ok": False, "error": "no such card"}
+    try:
+        with _ro_conn(path) as conn:
+            cols = _table_columns(conn, "tasks")
+            ws = "workspace_path" if "workspace_path" in cols else "'' AS workspace_path"
+            row = conn.execute(f"SELECT id, {ws} FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return {"ok": False, "error": "no such card"}
+            body = _card_bodies(conn, [task_id]).get(task_id, "")
+            comments = _card_comments(conn, [task_id]).get(task_id, [])
+            attachments = _card_attachments(conn, [task_id]).get(task_id, [])
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "body": body, "comments": comments, "attachments": attachments,
+            **_workspace_fields(row["workspace_path"])}
+
+
+def reveal_path(path_text: str) -> dict:
+    """Open a folder on the machine running the backend, for the popover's *Open folder*. The
+    renderer has no shell, so this is the only door; it fails softly instead of raising."""
+    folder = Path(path_text or "")
+    if not folder.is_dir():
+        return {"ok": False, "error": "that folder no longer exists"}
+    opener = "open" if sys.platform == "darwin" else "explorer" if sys.platform.startswith("win") else "xdg-open"
+    exe = shutil.which(opener)
+    if not exe:
+        return {"ok": False, "error": f"cannot open a folder here: {opener} is not installed"}
+    try:
+        proc = subprocess.run([exe, str(folder)], capture_output=True, text=True, timeout=15)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if proc.returncode != 0:
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return {"ok": False, "error": out[-300:] or f"{opener} failed"}
+    return {"ok": True}
 
 
 def card_status(board: str, task_id: str) -> str | None:

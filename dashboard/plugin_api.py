@@ -100,6 +100,28 @@ def archive_card(body: dict):
         return {"ok": False, "error": str(exc)}
 
 
+@router.get("/card/{board}/{task_id}")
+def card(board: str, task_id: str):
+    """One card's detail, for the pane's popover when the list left its body/comments out."""
+    try:
+        importlib.reload(core)  # pick up edits without a dashboard restart
+        return core.card_detail(board, task_id)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@router.post("/reveal")
+def reveal(body: dict):
+    """Open a card's workspace folder on the machine running the backend (the renderer has no shell)."""
+    folder = str((body or {}).get("path") or "").strip()
+    if not folder:
+        return {"ok": False, "error": "missing path"}
+    try:
+        return core.reveal_path(folder)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 @router.post("/file-failure")
 def file_failure(body: dict):
     """Turn a failed cron job into a Do item (or reuse the open one)."""

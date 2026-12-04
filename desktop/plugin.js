@@ -22,11 +22,16 @@ import {
   haptic,
   host,
   KEYBINDS_AREA,
+  MessageTextContent,
   PALETTE_AREA,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   queryClient,
   ScrollArea,
   Tip,
-  useQuery
+  useQuery,
+  writeClipboardText
 } from '@hermes/plugin-sdk'
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -382,7 +387,7 @@ function SnoozeMenu({ item, open, onOpenChange, onPick, onClosed }) {
   })
 }
 
-function Row({ rowKey, icon, iconTone, iconTip, title, sub, time, unread, muted, busy, actions, onOpen, nav, i }) {
+function Row({ rowKey, icon, iconTone, iconTip, title, sub, time, unread, muted, busy, actions, onOpen, onClick, nav, i }) {
   const selected = nav.sel === rowKey
   return jsx('div', {
     className: 'ibx-collapse',
@@ -400,7 +405,9 @@ function Row({ rowKey, icon, iconTone, iconTip, title, sub, time, unread, muted,
         className: cn('ibx-row', nav.entering && 'ibx-enter'),
         onClick: () => {
           nav.select(rowKey)
-          onOpen()
+          // A row may have a click that is not "open": a card row's click is its popover.
+          const go = onClick || onOpen
+          go?.()
         },
         onFocus: () => nav.select(rowKey, false),
         children: [
@@ -474,22 +481,187 @@ function WaitingRow({ s, nav, i }) {
   })
 }
 
-function CardRow({ card, nav, act, i }) {
+// Clicking a card opens this popover, not the chat: a single click gets the details, Enter (or the
+// popover's *Open chat*) opens the conversation, so the keyboard path never pays for a popover it
+// did not ask for. The popover is a Radix popover portaled out of the 300 px column, so it escapes
+// the dock and stays inside the window on the last row of a long list.
+function CardRow({ card, nav, act, i, detail, onDetailChange }) {
   const kind = card.block_kind ? card.block_kind.replace('_', ' ') : 'blocked'
   const what = card.status === 'triage' ? 'Triage' : kind[0].toUpperCase() + kind.slice(1)
   const board = card.board && card.board !== 'default' && jsx('span', { className: 'ibx-tag', children: card.board }, 'board')
-  return jsx(Row, {
-    rowKey: cardKey(card),
-    i,
-    icon: 'project',
-    iconTone: 'warn',
-    iconTip: `Kanban card · ${card.board} · ${card.id}`,
-    title: card.title,
-    sub: [board, `${what}${card.reason ? ` · ${card.reason}` : ''}`],
-    time: ago(card.since),
-    actions: jsx(IconButton, { label: 'Archive card (e)', icon: 'archive', onClick: () => act.archiveCard(card) }),
-    onOpen: () => (card.chat_id ? openChat(card.chat_id) : host.navigate('/kanban')),
-    nav
+  const key = cardKey(card)
+  const openCard = () => (card.chat_id ? openChat(card.chat_id) : host.navigate('/kanban'))
+  // Radix needs a DOM node to anchor on, and Esc must put the caret back on the row itself.
+  const anchor = useRef(null)
+  const focusRow = () =>
+    (anchor.current?.querySelector('[data-row]') || document.querySelector(`[data-row="${CSS.escape(key)}"]`))?.focus({ preventScroll: true })
+  return jsxs(Popover, {
+    open: detail === key,
+    onOpenChange: o => onDetailChange(o ? key : null),
+    children: [
+      jsx(
+        PopoverTrigger,
+        {
+          asChild: true,
+          children: jsx('div', {
+            ref: anchor,
+            className: 'ibx-detail-anchor',
+            children: jsx(Row, {
+              rowKey: key,
+              i,
+              icon: 'project',
+              iconTone: 'warn',
+              iconTip: `Kanban card · ${card.board} · ${card.id}`,
+              title: card.title,
+              sub: [board, `${what}${card.reason ? ` · ${card.reason}` : ''}`],
+              time: ago(card.since),
+              actions: jsx(IconButton, { label: 'Archive card (e)', icon: 'archive', onClick: () => act.archiveCard(card) }),
+              // The trigger opens the popover; the row itself only selects.
+              onClick: () => {},
+              onOpen: openCard,
+              nav
+            })
+          })
+        },
+        'row'
+      ),
+      jsx(PopoverContent, {
+        className: 'ibx-detail',
+        'data-ibx-detail': '',
+        'aria-label': card.title,
+        side: 'left', // the pane is a right dock: the panel opens over the app, never off-screen
+        align: 'start',
+        sideOffset: 8,
+        collisionPadding: 8, // Radix flips/shifts, so the last row of a long list still fits
+        onCloseAutoFocus: e => {
+          e.preventDefault() // not the anchor: back to the row, where j/k/e live
+          focusRow()
+        },
+        children: jsx(CardDetail, { card, onOpenChat: () => { onDetailChange(null); openCard() } })
+      }, 'detail')
+    ]
+  })
+}
+
+const KB = 1024
+function bytes(n) {
+  n = Number(n) || 0
+  if (n < KB) return `${n} B`
+  if (n < KB * KB) return `${Math.round(n / KB)} KB`
+  return `${(n / (KB * KB)).toFixed(1)} MB`
+}
+
+// What the popover shows. A board over core's detail cap sends rows without body/comments, so the
+// first open fetches that one card (`GET /card/<board>/<id>`) behind a small loading line; a failed
+// read or a failed *Open folder* reports itself inline instead of leaving a blank panel.
+function CardDetail({ card, onOpenChat }) {
+  const [detail, setDetail] = useState(null)
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const lazy = !card.body && !(card.comments || []).length
+
+  useEffect(() => {
+    if (!lazy) return
+    let live = true
+    setLoading(true)
+    rest(`/card/${encodeURIComponent(card.board)}/${encodeURIComponent(card.id)}`)
+      .then(res => {
+        if (!live) return
+        if (res?.ok) setDetail(res)
+        else setError(res?.error || 'Could not load this card')
+      })
+      .catch(e => live && setError(e?.message || 'Could not load this card'))
+      .finally(() => live && setLoading(false))
+    return () => {
+      live = false
+    }
+  }, [])
+
+  const shown = detail || card
+  const body = shown.body || ''
+  const comments = shown.comments || []
+  const attachments = shown.attachments || []
+  const md = text => jsx(MessageTextContent, { text, isRunning: false, previewOnly: true, disableArtifacts: true })
+
+  const copyId = () =>
+    writeClipboardText(card.id)
+      .then(() => host.notify({ kind: 'info', message: `Copied ${card.id}` }))
+      .catch(e => setError(e?.message || 'Could not copy the id'))
+
+  const reveal = async () => {
+    setError('')
+    const res = await rest('/reveal', { method: 'POST', body: { path: shown.workspace_path } })
+      .catch(e => ({ ok: false, error: e?.message }))
+    if (!res?.ok) setError(res?.error || 'Could not open that folder')
+  }
+
+  const action = (key, icon, label, onClick) =>
+    jsx('button', { type: 'button', className: 'ibx-detail-action', onClick, children: [jsx(Codicon, { name: icon }), label] }, key)
+
+  return jsxs('div', {
+    className: 'ibx-detail-in',
+    children: [
+      jsxs('div', {
+        className: 'ibx-detail-head',
+        children: [
+          jsx('span', { className: 'ibx-detail-title', children: card.title }),
+          jsx('span', { className: 'ibx-mono ibx-dim', children: `${card.board} · ${card.id}` })
+        ]
+      }),
+      loading && jsx('div', { className: 'ibx-detail-note', children: 'Loading card…' }),
+      error && jsx('div', { className: 'ibx-detail-note', 'data-tone': 'err', children: error }),
+      !loading && !body && !error && jsx('div', { className: 'ibx-detail-note', children: 'No body on this card.' }),
+      body && jsx('div', { className: 'ibx-detail-body', children: md(body) }),
+      comments.length > 0 &&
+        jsxs('div', {
+          className: 'ibx-detail-block',
+          children: [
+            jsx('div', { className: 'ibx-detail-label', children: comments.length === 1 ? 'Last comment' : `Last ${comments.length} comments` }),
+            ...comments.map((c, k) =>
+              jsxs('div', {
+                className: 'ibx-detail-comment',
+                children: [
+                  jsxs('div', {
+                    className: 'ibx-detail-who',
+                    children: [
+                      jsx('span', { children: c.author || 'someone' }),
+                      jsx('span', { className: 'ibx-mono ibx-dim', children: ago(c.created_at) })
+                    ]
+                  }),
+                  jsx('div', { className: 'ibx-detail-text', children: md(c.body || '') })
+                ]
+              }, k)
+            )
+          ]
+        }),
+      attachments.length > 0 &&
+        jsxs('div', {
+          className: 'ibx-detail-block',
+          children: [
+            jsx('div', { className: 'ibx-detail-label', children: attachments.length === 1 ? 'Attachment' : 'Attachments' }),
+            ...attachments.map(a =>
+              jsxs('div', {
+                className: 'ibx-detail-file',
+                children: [
+                  jsx(Codicon, { name: 'file' }),
+                  jsx('span', { className: 'ibx-detail-name', children: a.filename }),
+                  jsx('span', { className: 'ibx-mono ibx-dim', children: bytes(a.size) })
+                ]
+              }, a.id)
+            )
+          ]
+        }),
+      jsxs('div', {
+        className: 'ibx-detail-actions',
+        children: [
+          action('chat', 'comment-discussion', 'Open chat', onOpenChat),
+          // Only when the folder is still there: the backend answers `workspace_exists`, the
+          // renderer has no filesystem of its own.
+          shown.workspace_exists && action('folder', 'folder-opened', 'Open folder', reveal),
+          action('copy', 'copy', 'Copy id', copyId)
+        ].filter(Boolean)
+      })
+    ]
   })
 }
 
@@ -965,7 +1137,8 @@ function TasksSection() {
 // a hint for a silent no-op, which reads as a broken pane.
 const HINTS = {
   default: ['j k move', ' · ', '↵ open', ' · ', 'e done', ' · ', 's snooze', ' · ', 'z undo'],
-  card: ['j k move', ' · ', '↵ open', ' · ', 'e archive', ' · ', 'z undo'],
+  // A card has a details popover of its own: Space shows it, Enter still opens the chat.
+  card: ['j k move', ' · ', 'space details', ' · ', '↵ open', ' · ', 'e archive', ' · ', 'z undo'],
   group: ['↵ fold']
 }
 
@@ -974,6 +1147,7 @@ function InboxPane() {
   const [showSnoozed, setShowSnoozed] = useState(false)
   const [sel, setSel] = useState(null)
   const [snoozeFor, setSnoozeFor] = useState(null)
+  const [detail, setDetail] = useState(null) // cardKey whose details popover is open
   const [leaving, setLeaving] = useState(() => new Set())
   const [entering, setEntering] = useState(true)
   const [celebrate, setCelebrate] = useState(false)
@@ -1045,21 +1219,30 @@ function InboxPane() {
 
   // Flat order for the keyboard: what blocks you, then the inbox, then folded sections if open.
   // `kind` is what the footer and the key handlers read: a row may only offer the keys it has.
+  // `detail` marks the rows with a details popover (Space).
+  const cardRow = c => ({
+    key: cardKey(c),
+    kind: 'card',
+    detail: true,
+    open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')),
+    done: () => act.current.archiveCard(c)
+  })
   const order = [
     ...waiting.map(s => ({ key: `w:${s.id}`, kind: 'waiting', open: () => openChat(s.session_key || s.id) })),
     ...(grouped
       ? groups.flatMap(g => [
           { key: `g:${g.name}`, kind: 'group', click: true },
-          ...(foldedGroups.has(g.name)
-            ? []
-            : g.cards.map(c => ({ key: cardKey(c), kind: 'card', open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) })))
+          ...(foldedGroups.has(g.name) ? [] : g.cards.map(cardRow))
         ])
-      : cards.map(c => ({ key: cardKey(c), kind: 'card', open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')), done: () => act.current.archiveCard(c) }))),
+      : cards.map(cardRow)),
     ...failed.map(j => ({ key: `f:${j.id}`, kind: 'failed', click: true })),
     ...open.map(i => ({ key: i.id, kind: 'item', open: () => openChat(i.id), done: () => act.current.done(i), snooze: () => setSnoozeFor(i.id) })),
     ...(showSnoozed ? snoozed.map(i => ({ key: i.id, kind: 'item', open: () => openChat(i.id), done: () => act.current.wake(i) })) : []),
     ...(showDone ? done.map(i => ({ key: i.id, kind: 'item', open: () => openChat(i.id), done: () => act.current.reopen(i) })) : [])
   ].filter(r => !leaving.has(r.key))
+
+  // An open popover belongs to a row that is still here; a row that left (archived) takes it with it.
+  const detailKey = detail && order.some(r => r.key === detail) ? detail : null
 
   const focusRow = key => {
     const el = rootRef.current?.querySelector(`[data-row="${CSS.escape(key)}"]`)
@@ -1104,6 +1287,9 @@ function InboxPane() {
 
   const onKeyDown = e => {
     if (e.target.closest?.('input, textarea, [contenteditable=true]')) return
+    // An open details popover owns the keyboard: Radix closes it on Esc and hands focus back to the
+    // row, and j/k must not move the list out from under it.
+    if (detailKey) return
     if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) {
       if ((e.metaKey || e.ctrlKey) && e.key === 'z' && undo() != null) e.preventDefault()
       return
@@ -1127,10 +1313,11 @@ function InboxPane() {
     if (k === 'j' || k === 'ArrowDown') move(1)
     else if (k === 'k' || k === 'ArrowUp') move(-1)
     else if (header && k === 'Enter') openRow(row)
-    else if (header && (k === 'o' || k === 'e' || k === 's')) {
+    else if (header && (k === 'o' || k === 'e' || k === 's' || k === ' ')) {
       e.preventDefault()
       return
-    } else if ((k === 'Enter' || k === 'o') && row) openRow(row)
+    } else if (k === ' ' && row?.detail) setDetail(row.key)
+    else if ((k === 'Enter' || k === 'o') && row) openRow(row)
     else if (k === 'e' && row?.done) row.done()
     else if (k === 's' && row?.snooze) row.snooze()
     else if (k === 'z') undo()
@@ -1156,6 +1343,7 @@ function InboxPane() {
       })
     })
   let n = 0
+  const cardEl = c => jsx(CardRow, { card: c, nav, act: act.current, i: n++, detail: detailKey, onDetailChange: setDetail }, cardKey(c))
 
   return jsxs('div', {
     ref: rootRef,
@@ -1169,7 +1357,8 @@ function InboxPane() {
       rootRef.current?.setAttribute('data-overlay-surface', '')
     },
     onBlur: e => {
-      if (rootRef.current?.contains(e.relatedTarget)) return
+      // Focus inside the details popover is still the pane's: it is portaled out of the column.
+      if (rootRef.current?.contains(e.relatedTarget) || e.relatedTarget?.closest?.('[data-ibx-detail]')) return
       rootRef.current?.removeAttribute('data-overlay-surface')
       if (e.relatedTarget) hadFocus.current = false
     },
@@ -1203,11 +1392,9 @@ function InboxPane() {
                           onToggle: () => toggleGroup(g.name),
                           nav
                         }),
-                        ...(foldedGroups.has(g.name)
-                          ? []
-                          : g.cards.map(c => jsx(CardRow, { card: c, nav, act: act.current, i: n++ }, cardKey(c))))
+                        ...(foldedGroups.has(g.name) ? [] : g.cards.map(cardEl))
                       ])
-                    : cards.map(c => jsx(CardRow, { card: c, nav, act: act.current, i: n++ }, cardKey(c)))),
+                    : cards.map(cardEl)),
                   ...failed.map(j => jsx(FailedRow, { job: j, nav, i: n++ }, `f:${j.id}`))
                 ]
               }),
@@ -1523,6 +1710,28 @@ const STYLES = `
 .ibx-menu-label{padding:4px 8px 2px;font-size:11px;color:var(--ui-text-tertiary)}
 .ibx-menu-item{display:flex;gap:8px;align-items:center;font-size:12px}
 .ibx-menu-key{font-family:var(--font-mono,monospace);font-size:10px;width:10px;color:var(--ui-text-quaternary)}
+.ibx-detail-anchor{display:block;outline:none}
+/* The card details popover: portaled out of the 300 px dock, so it gets its own width and
+   scrolls its body instead of the list. */
+.ibx-detail.ibx-detail{width:min(420px,calc(100vw - 24px));max-height:min(70vh,560px);overflow:auto;padding:12px 13px 11px;font-size:12.5px;line-height:18px}
+.ibx-detail-in{display:flex;flex-direction:column;gap:9px}
+.ibx-detail-head{display:flex;flex-direction:column;gap:2px}
+.ibx-detail-title{font-size:13px;font-weight:600;line-height:18px;color:var(--ui-text-primary);overflow-wrap:anywhere}
+.ibx-detail-body{max-height:220px;overflow:auto;color:var(--ui-text-secondary);overflow-wrap:anywhere}
+.ibx-detail-note{font-size:12px;color:var(--ui-text-quaternary);font-style:italic}
+.ibx-detail-note[data-tone=err]{color:var(--dt-destructive,#D14D41);font-style:normal}
+.ibx-detail-block{display:flex;flex-direction:column;gap:6px;padding-top:8px;border-top:1px solid var(--ui-stroke-secondary)}
+.ibx-detail-label{font-size:10px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ui-text-quaternary)}
+.ibx-detail-comment{display:flex;flex-direction:column;gap:2px}
+.ibx-detail-who{display:flex;align-items:baseline;gap:6px;font-weight:600;color:var(--ui-text-secondary)}
+.ibx-detail-text{color:var(--ui-text-tertiary);overflow-wrap:anywhere}
+.ibx-detail-file{display:flex;align-items:center;gap:6px;color:var(--ui-text-secondary)}
+.ibx-detail-name{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ibx-detail-actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:9px;border-top:1px solid var(--ui-stroke-secondary)}
+.ibx-detail-action{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 9px;border-radius:6px;font-size:12px;color:var(--ui-text-secondary);background:var(--chrome-action-hover);transition:background 150ms ${EASE},color 150ms ${EASE},transform 120ms ${EASE}}
+.ibx-detail-action:hover{color:var(--ui-text-primary);background:var(--ui-control-hover-background,var(--chrome-action-hover))}
+.ibx-detail-action:active{transform:scale(.96)}
+.ibx-detail-action .codicon{font-size:13px}
 .ibx-note{padding:10px 12px;font-size:12px;color:var(--ui-text-tertiary)}
 .ibx-skeleton{display:flex;flex-direction:column;gap:6px;padding:8px}
 .ibx-skeleton>div{height:42px;border-radius:7px;background:var(--chrome-action-hover);animation:ibx-pulse 1.4s ease-in-out infinite}
