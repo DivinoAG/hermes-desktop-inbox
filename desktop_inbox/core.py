@@ -564,7 +564,7 @@ def archive_card(board: str, task_id: str) -> dict:
     return {"ok": True}
 
 
-def answer_card(board: str, task_id: str, text: str) -> dict:
+def answer_card(board: str, task_id: str, text: str, author: str | None = None) -> dict:
     """Answer a blocked card from the pane: post `ANSWER: <text>`, then unblock it.
 
     The comment goes first and is never deleted: it is the record the worker reads. `ok` is True
@@ -579,11 +579,18 @@ def answer_card(board: str, task_id: str, text: str) -> dict:
     answer = " ".join((text or "").split())
     if not answer:
         return {"ok": False, "error": "empty answer"}
+    # The decision is the owner's, not the profile's: attribute it to `user_name` when one is set.
+    author = " ".join((author or settings.get("user_name") or "").split())
+    if len(author) > 64:
+        return {"ok": False, "error": "author too long"}
+    argv = [hermes_bin(), "kanban", "--board", board, "comment", task_id, f"ANSWER: {answer}"]
+    if author:
+        argv += ["--author", author]
     try:
         comment = subprocess.run(
             # `hermes kanban comment <task_id> <text...>` takes the body positionally; `--body`
             # is not a flag and the CLI exits 2 on it.
-            [hermes_bin(), "kanban", "--board", board, "comment", task_id, f"ANSWER: {answer}"],
+            argv,
             capture_output=True, text=True, timeout=60)
     except Exception as exc:  # never raise out to the handler
         return {"ok": False, "error": f"comment failed: {exc}"}
