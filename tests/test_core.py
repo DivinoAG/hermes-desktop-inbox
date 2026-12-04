@@ -502,5 +502,104 @@ class CardDetailTests(unittest.TestCase):
             self.assertFalse(core.card_detail(board, task)["ok"])
 
 
+class DecisionParsingTests(unittest.TestCase):
+    """F3: the pane only answers what it can read as a decision."""
+
+    def test_two_options(self):
+        got = core.parse_decision("Decision: ship it?\n- now\n- later")
+        self.assertEqual(got, {"question": "ship it?", "options": ["now", "later"]})
+
+    def test_three_options_with_prose_around(self):
+        text = ("Some context first.\n\nDecision: which branch?\n"
+                "- `feat/access`\n- main\n- a new one\n\nAnd a trailing note.")
+        got = core.parse_decision(text)
+        self.assertEqual(got["question"], "which branch?")
+        self.assertEqual(got["options"], ["`feat/access`", "main", "a new one"])
+
+    def test_one_option_is_not_a_decision(self):
+        self.assertIsNone(core.parse_decision("Decision: only one?\n- just this"))
+
+    def test_no_header_is_not_a_decision(self):
+        self.assertIsNone(core.parse_decision("- a\n- b"))
+
+
+class AnswerCardTests(unittest.TestCase):
+    """F3: answering posts the ANSWER comment, unblocks, and believes only the read-back."""
+
+    def setUp(self):
+        import sqlite3
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.argv_log = self.home / "argv.log"
+        conn = sqlite3.connect(self.home / "kanban.db")
+        conn.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,"
+            " created_at INTEGER NOT NULL);"
+            "CREATE TABLE task_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
+            " author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);"
+        )
+        conn.execute("INSERT INTO tasks (id, title, status, created_at) VALUES ('t1', 'Decide', 'blocked', 10)")
+        conn.commit()
+        conn.close()
+        fake = self.home / "hermes"
+        fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sqlite3, sys\n"
+            "argv = sys.argv[1:]\n"
+            "open(os.environ['FAKE_ARGV_LOG'], 'a').write(json.dumps(argv) + '\\n')\n"
+            "db = os.environ['FAKE_KANBAN_DB']\n"
+            "if 'comment' in argv:\n"
+            "    i = argv.index('comment')\n"
+            "    body = argv[argv.index('--body') + 1] if '--body' in argv else ''\n"
+            "    c = sqlite3.connect(db)\n"
+            "    c.execute('INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)',\n"
+            "              (argv[i + 1], 'inbox', body, 1))\n"
+            "    c.commit(); c.close()\n"
+            "if 'unblock' in argv and os.environ.get('FAKE_UNBLOCK_NOOP') != '1':\n"
+            "    c = sqlite3.connect(db)\n"
+            "    c.execute(\"UPDATE tasks SET status = 'ready' WHERE id = ?\", (argv[argv.index('unblock') + 1],))\n"
+            "    c.commit(); c.close()\n")
+        fake.chmod(0o755)
+        self.patches = [
+            mock.patch.object(settings, "hermes_home", return_value=self.home),
+            mock.patch.dict(os.environ, {"PATH": f"{self.home}:{os.environ.get('PATH', '')}",
+                                         "FAKE_ARGV_LOG": str(self.argv_log),
+                                         "FAKE_KANBAN_DB": str(self.home / "kanban.db")}),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.stop()
+        self.tmp.cleanup()
+
+    def _argv(self):
+        return [json.loads(line) for line in self.argv_log.read_text().splitlines()] if self.argv_log.exists() else []
+
+    def test_refuses_bad_ids_without_calling_hermes(self):
+        for board, task in (("../x", "t1"), ("", "t1"), ("a/b", "t1"), ("default", "a/b")):
+            self.assertFalse(core.answer_card(board, task, "yes")["ok"])
+        self.assertEqual(self._argv(), [])
+
+    def test_posts_the_answer_comment_and_unblocks(self):
+        got = core.answer_card("default", "t1", "now")
+        self.assertTrue(got["ok"], got)
+        import sqlite3
+        conn = sqlite3.connect(self.home / "kanban.db")
+        body, status = conn.execute(
+            "SELECT body, (SELECT status FROM tasks WHERE id = 't1') FROM task_comments WHERE task_id = 't1'"
+        ).fetchone()
+        conn.close()
+        self.assertEqual(body, "ANSWER: now")
+        self.assertEqual(status, "ready")
+
+    def test_ok_only_when_the_read_back_left_blocked(self):
+        with mock.patch.dict(os.environ, {"FAKE_UNBLOCK_NOOP": "1"}):
+            got = core.answer_card("default", "t1", "now")
+        self.assertFalse(got["ok"])
+        self.assertIn("blocked", got["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
