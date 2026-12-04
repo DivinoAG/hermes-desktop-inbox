@@ -409,6 +409,38 @@ def _card_subs(conn: sqlite3.Connection, ids: list[str]) -> dict[str, str]:
     return out
 
 
+DECISION_HEADER = re.compile(r"\s*Decision:\s*(\S.*?)\s*$")
+DECISION_BULLET = re.compile(r"\s*[-*]\s+(\S.*?)\s*$")
+
+
+def parse_decision(text: str) -> dict | None:
+    """The pane's copy of the decision grammar:
+
+        Decision: <one-line question>
+        - <option A>
+        - <option B>
+
+    The header and its bullets may sit anywhere, with prose before and after. Fewer than two
+    bullets is not a choice, so it is None; no header at all is None too. Pure text, no board
+    read, so any producer (the block guard, a hand-written body) can satisfy it.
+    """
+    lines = (text or "").splitlines()
+    for i, line in enumerate(lines):
+        head = DECISION_HEADER.match(line)
+        if not head:
+            continue
+        options: list[str] = []
+        for following in lines[i + 1:]:
+            if not following.strip():
+                continue  # blank lines inside the block are spacing, not the end of it
+            bullet = DECISION_BULLET.match(following)
+            if not bullet:
+                break  # the first line that is not a bullet closes the block
+            options.append(bullet.group(1))
+        return {"question": head.group(1), "options": options} if len(options) >= 2 else None
+    return None
+
+
 def attention_cards() -> list[dict]:
     """Blocked / triage cards on every board, each linked to the Desktop chat that subscribed to
     it (the chat that created it), so the pane opens THAT chat.
@@ -454,6 +486,9 @@ def attention_cards() -> list[dict]:
                         "body": bodies.get(t["id"], ""),
                         "comments": comments.get(t["id"], []),
                         "attachments": attachments.get(t["id"], []),
+                        # The guard writes the Decision block into the block reason, so that is
+                        # read first; a hand-written body is the fallback.
+                        "decision": parse_decision(reason or bodies.get(t["id"], "")),
                         **_workspace_fields(t["workspace_path"]),
                     })
         except Exception:
@@ -482,7 +517,7 @@ def card_detail(board: str, task_id: str) -> dict:
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "body": body, "comments": comments, "attachments": attachments,
-            **_workspace_fields(row["workspace_path"])}
+            "decision": parse_decision(body), **_workspace_fields(row["workspace_path"])}
 
 
 def reveal_path(path_text: str) -> dict:
@@ -527,6 +562,43 @@ def archive_card(board: str, task_id: str) -> dict:
         out = ((proc.stdout or "") + (proc.stderr or "")).strip()
         return {"ok": False, "error": out[-300:] or f"status is {status}"}
     return {"ok": True}
+
+
+def answer_card(board: str, task_id: str, text: str) -> dict:
+    """Answer a blocked card from the pane: post `ANSWER: <text>`, then unblock it.
+
+    The comment goes first and is never deleted: it is the record the worker reads. `ok` is True
+    only when the read-back says the card is no longer `blocked` — the harness exit code is not
+    proof. Any failure past the comment says the comment was already posted, so the caller never
+    retries into a duplicate.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", board or "") or not re.fullmatch(r"[A-Za-z0-9._-]+", task_id or ""):
+        return {"ok": False, "error": "bad board or card id"}
+    if board not in dict(board_dbs()):
+        return {"ok": False, "error": "no such card"}
+    answer = " ".join((text or "").split())
+    if not answer:
+        return {"ok": False, "error": "empty answer"}
+    try:
+        comment = subprocess.run(
+            [hermes_bin(), "kanban", "--board", board, "comment", task_id, "--body", f"ANSWER: {answer}"],
+            capture_output=True, text=True, timeout=60)
+    except Exception as exc:  # never raise out to the handler
+        return {"ok": False, "error": f"comment failed: {exc}"}
+    if comment.returncode != 0:
+        out = ((comment.stdout or "") + (comment.stderr or "")).strip()
+        return {"ok": False, "error": out[-300:] or "the ANSWER comment could not be posted"}
+    try:
+        proc = subprocess.run([hermes_bin(), "kanban", "--board", board, "unblock", task_id],
+                              capture_output=True, text=True, timeout=60)
+    except Exception as exc:
+        return {"ok": False, "error": f"unblock failed: {exc} (the ANSWER comment was already posted)"}
+    status = card_status(board, task_id)
+    if status and status != "blocked":
+        return {"ok": True}
+    out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+    return {"ok": False, "error": f"unblock did not take: {out[-300:] or f'status is {status}'}"
+                                  " (the ANSWER comment was already posted)"}
 
 
 # ── snooze ───────────────────────────────────────────────────────────────

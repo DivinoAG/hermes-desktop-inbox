@@ -110,6 +110,19 @@ def card(board: str, task_id: str):
         return {"ok": False, "error": str(exc)}
 
 
+@router.post("/card/{board}/{task_id}/answer")
+def answer_card(board: str, task_id: str, body: dict):
+    """Answer a blocked card from the pane: post `ANSWER: <text>` and unblock it, behind a read-back."""
+    text = str((body or {}).get("text") or "").strip()
+    if not text:
+        return {"ok": False, "error": "empty answer"}  # no write for a blank answer
+    try:
+        importlib.reload(core)  # pick up edits without a dashboard restart
+        return core.answer_card(board, task_id, text)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 @router.post("/reveal")
 def reveal(body: dict):
     """Open a card's workspace folder on the machine running the backend (the renderer has no shell)."""

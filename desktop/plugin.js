@@ -543,7 +543,9 @@ function CardRow({ card, nav, act, i, detail, onDetailChange }) {
         // `null` when the card has no chat: CardDetail then renders no *Open chat* action.
         children: jsx(CardDetail, {
           card,
-          onOpenChat: card.chat_id ? () => { onDetailChange(null); openCard() } : null
+          onOpenChat: card.chat_id ? () => { onDetailChange(null); openCard() } : null,
+          // An answer closes the popover; the refetch that follows is what removes the row.
+          onAnswered: () => onDetailChange(null)
         })
       }, 'detail')
     ]
@@ -561,10 +563,26 @@ function bytes(n) {
 // What the popover shows. A board over core's detail cap sends rows without body/comments, so the
 // first open fetches that one card (`GET /card/<board>/<id>`) behind a small loading line; a failed
 // read or a failed *Open folder* reports itself inline instead of leaving a blank panel.
-function CardDetail({ card, onOpenChat }) {
+//
+// The answer block is the point of the pane: a card whose block reason (or body) carries a
+// `Decision:` block gets a button per option, and every card gets the free-text line. Answering
+// writes `ANSWER: <text>` and unblocks on the backend; `ok` there means the read-back left
+// `blocked`, so a success closes the popover and the next fetch drops the row. Nothing is removed
+// locally: the row leaves when the server stops listing it.
+const DECISION_BUTTONS = 4
+
+// Two options or it is not a choice: never a block titled Decision with one button under it.
+const asDecision = value =>
+  value && Array.isArray(value.options) && value.options.length >= 2 ? value : null
+
+function CardDetail({ card, onOpenChat, onAnswered }) {
   const [detail, setDetail] = useState(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
+  const [answerText, setAnswerText] = useState('')
+  const [answerError, setAnswerError] = useState('')
+  const [answering, setAnswering] = useState(false)
+  const [more, setMore] = useState(false)
   const lazy = !card.body && !(card.comments || []).length
 
   useEffect(() => {
@@ -602,11 +620,64 @@ function CardDetail({ card, onOpenChat }) {
     if (!res?.ok) setError(res?.error || 'Could not open that folder')
   }
 
+  const decision = asDecision(card.decision) || asDecision(detail && detail.decision)
+  const choices = decision ? decision.options : []
+  const buttons = choices.slice(0, DECISION_BUTTONS)
+  const extra = choices.slice(DECISION_BUTTONS)
+
+  // One write path for a clicked option and for typed text. The controls lock while it runs, a
+  // success closes the popover (the confirm fetch supplies the row's absence), a failure stays
+  // visible above the input with everything enabled again.
+  const answer = async value => {
+    const text = String(value || '').trim()
+    if (!text || answering) return
+    setAnswering(true)
+    setAnswerError('')
+    const res = await rest(`/card/${encodeURIComponent(card.board)}/${encodeURIComponent(card.id)}/answer`, {
+      method: 'POST',
+      body: { text }
+    }).catch(e => ({ ok: false, error: e?.message }))
+    if (res?.ok) {
+      tap()
+      refresh()
+      onAnswered?.()
+      return
+    }
+    setAnswering(false)
+    setAnswerError(res?.error || 'Could not answer this card')
+  }
+
+  // 1-4 answer with the keyboard while the popover holds focus; the caret in the input wins, and
+  // Esc is left to Radix, which closes the popover without answering.
+  const onAnswerKey = e => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.target?.closest?.('input, textarea, [contenteditable=true]')) return
+    const n = Number(e.key)
+    if (!Number.isInteger(n) || n < 1 || n > buttons.length) return
+    e.preventDefault()
+    answer(buttons[n - 1])
+  }
+
+  const choice = (option, k, withKey = true) =>
+    jsxs('button', {
+      type: 'button',
+      className: 'ibx-detail-choice',
+      disabled: answering,
+      onClick: () => answer(option),
+      children: [
+        // Only the first four carry a number: that is the keyboard range, and a key badge on the
+        // rest would promise a shortcut that answers nothing.
+        withKey ? jsx('span', { className: 'ibx-detail-key', children: String(k + 1) }) : null,
+        jsx('span', { className: 'ibx-detail-choice-text', children: option })
+      ].filter(Boolean)
+    }, `c${k}`)
+
   const action = (key, icon, label, onClick) =>
     jsx('button', { type: 'button', className: 'ibx-detail-action', onClick, children: [jsx(Codicon, { name: icon }), label] }, key)
 
   return jsxs('div', {
     className: 'ibx-detail-in',
+    onKeyDown: onAnswerKey, // digits answer while the popover holds focus
     children: [
       jsxs('div', {
         className: 'ibx-detail-head',
@@ -658,6 +729,57 @@ function CardDetail({ card, onOpenChat }) {
             )
           ]
         }),
+      jsxs('div', {
+        className: 'ibx-detail-block ibx-detail-answer-block',
+        children: [
+          // A block only when there is a real choice: the question and its options.
+          choices.length > 0 &&
+            jsxs('div', {
+              className: 'ibx-detail-decision',
+              children: [
+                jsx('div', { className: 'ibx-detail-label', children: 'Decision' }),
+                jsx('div', { className: 'ibx-detail-question', children: decision.question }),
+                jsx('div', { className: 'ibx-detail-choices', children: buttons.map(choice) }),
+                extra.length > 0 &&
+                  jsx('button', {
+                    type: 'button',
+                    className: 'ibx-detail-more',
+                    'aria-expanded': more,
+                    onClick: () => setMore(v => !v),
+                    children: more ? 'Fewer options' : `More (${extra.length})`
+                  }),
+                more &&
+                  jsx('div', { className: 'ibx-detail-choices', children: extra.map((o, k) => choice(o, k + DECISION_BUTTONS, false)) })
+              ]
+            }),
+          answerError && jsx('div', { className: 'ibx-detail-note', 'data-tone': 'err', children: answerError }),
+          // Always there: a card with no options is answered by typing, and so is one with options.
+          jsxs('form', {
+            className: 'ibx-detail-answer',
+            onSubmit: e => {
+              e.preventDefault()
+              answer(answerText)
+            },
+            children: [
+              jsx('input', {
+                type: 'text',
+                className: 'ibx-detail-input',
+                value: answerText,
+                disabled: answering,
+                placeholder: choices.length > 0 ? 'Or type an answer…' : 'Answer this card…',
+                'aria-label': 'Answer',
+                onChange: e => setAnswerText(e.target.value)
+              }),
+              jsx('button', {
+                type: 'submit',
+                className: 'ibx-detail-send',
+                disabled: answering || !answerText.trim(),
+                children: answering ? 'Sending…' : 'Answer'
+              })
+            ]
+          })
+        ]
+      }),
       jsxs('div', {
         className: 'ibx-detail-actions',
         children: [
@@ -1757,6 +1879,28 @@ const STYLES = `
 .ibx-detail-action:hover{color:var(--ui-text-primary);background:var(--ui-control-hover-background,var(--chrome-action-hover))}
 .ibx-detail-action:active{transform:scale(.96)}
 .ibx-detail-action .codicon{font-size:13px}
+/* The answer block: the decision as buttons (never a dropdown — four at most, the rest folded
+   under "more") plus the free-text line every card gets. Buttons wrap instead of widening the
+   panel, so a long option cannot push the popover into a horizontal scroll. */
+.ibx-detail-decision{display:flex;flex-direction:column;gap:6px;min-width:0}
+.ibx-detail-question{font-size:12.5px;font-weight:600;line-height:17px;color:var(--ui-text-primary);overflow-wrap:anywhere}
+.ibx-detail-choices{display:flex;flex-wrap:wrap;gap:5px;min-width:0}
+.ibx-detail-choice{display:inline-flex;align-items:baseline;gap:6px;min-height:26px;max-width:100%;padding:3px 9px;border-radius:6px;text-align:left;font-size:12px;line-height:18px;color:var(--ui-text-secondary);background:var(--chrome-action-hover);transition:background 150ms ${EASE},color 150ms ${EASE},transform 120ms ${EASE}}
+.ibx-detail-choice:hover:not(:disabled){color:var(--ui-text-primary);background:var(--ui-control-hover-background,var(--chrome-action-hover))}
+.ibx-detail-choice:active:not(:disabled){transform:scale(.96)}
+.ibx-detail-choice:disabled{opacity:.55;cursor:default}
+.ibx-detail-key{font-family:var(--font-mono,monospace);font-size:10px;color:var(--ui-text-quaternary)}
+.ibx-detail-choice-text{min-width:0;overflow-wrap:anywhere}
+.ibx-detail-more{align-self:flex-start;padding:2px 0;font-size:11px;color:var(--ui-accent);transition:opacity 150ms ${EASE}}
+.ibx-detail-more:hover{opacity:.8}
+.ibx-detail-answer{display:flex;align-items:center;gap:6px;min-width:0}
+.ibx-detail-input{flex:1;min-width:0;height:26px;padding:0 8px;border-radius:6px;border:1px solid var(--ui-stroke-secondary);background:var(--ui-bg-elevated,transparent);color:var(--ui-text-primary);font:inherit;font-size:12px;outline:none;transition:border-color 150ms ${EASE}}
+.ibx-detail-input:focus{border-color:var(--ui-accent)}
+.ibx-detail-input::placeholder{color:var(--ui-text-quaternary)}
+.ibx-detail-send{flex-shrink:0;height:26px;padding:0 10px;border-radius:6px;font-size:12px;font-weight:600;color:var(--ui-accent);background:var(--chrome-action-hover);transition:background 150ms ${EASE},opacity 150ms ${EASE},transform 120ms ${EASE}}
+.ibx-detail-send:hover:not(:disabled){background:var(--ui-control-hover-background,var(--chrome-action-hover))}
+.ibx-detail-send:active:not(:disabled){transform:scale(.96)}
+.ibx-detail-send:disabled{opacity:.5;cursor:default}
 .ibx-note{padding:10px 12px;font-size:12px;color:var(--ui-text-tertiary)}
 .ibx-skeleton{display:flex;flex-direction:column;gap:6px;padding:8px}
 .ibx-skeleton>div{height:42px;border-radius:7px;background:var(--chrome-action-hover);animation:ibx-pulse 1.4s ease-in-out infinite}
