@@ -440,5 +440,67 @@ class ProjectGroupingTests(unittest.TestCase):
             self.assertTrue(settings.load()["group_by_project"])
 
 
+class CardDetailTests(unittest.TestCase):
+    """F2: the pane's popover needs the card body, comments, attachments and workspace path."""
+
+    def setUp(self):
+        import sqlite3
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.patch = mock.patch.object(settings, "hermes_home", return_value=self.home)
+        self.patch.start()
+        conn = sqlite3.connect(self.home / "kanban.db")
+        conn.executescript(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL,"
+            " created_at INTEGER NOT NULL, project_id TEXT, assignee TEXT, block_kind TEXT,"
+            " body TEXT, workspace_path TEXT);"
+            "CREATE TABLE task_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT,"
+            " run_id INTEGER, kind TEXT, payload TEXT, created_at INTEGER);"
+            "CREATE TABLE task_comments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
+            " author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL);"
+            "CREATE TABLE task_attachments (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL,"
+            " filename TEXT NOT NULL, stored_path TEXT NOT NULL, content_type TEXT,"
+            " size INTEGER NOT NULL DEFAULT 0, uploaded_by TEXT, created_at INTEGER NOT NULL);"
+            "CREATE TABLE kanban_notify_subs (task_id TEXT, platform TEXT, chat_id TEXT,"
+            " thread_id TEXT DEFAULT '', created_at INTEGER);"
+        )
+        conn.execute(
+            "INSERT INTO tasks (id, title, status, created_at, body, workspace_path)"
+            " VALUES ('t1', 'Needs a decision', 'blocked', 10, 'Body text', '/tmp/does-not-exist')")
+        for i in range(5):
+            conn.execute("INSERT INTO task_comments (task_id, author, body, created_at)"
+                         " VALUES ('t1', ?, ?, ?)", (f"who{i}", f"comment {i}", 100 + i))
+        conn.execute("INSERT INTO task_attachments (task_id, filename, stored_path, size, created_at)"
+                     " VALUES ('t1', 'shot.png', '/tmp/shot.png', 2048, 200)")
+        conn.commit()
+        conn.close()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.tmp.cleanup()
+
+    def test_attention_card_carries_detail_fields(self):
+        card = core.attention_cards()[0]
+        self.assertEqual(card["body"], "Body text")
+        self.assertEqual(card["workspace_path"], "/tmp/does-not-exist")
+        self.assertEqual(card["attachments"][0]["filename"], "shot.png")
+        self.assertEqual(card["attachments"][0]["size"], 2048)
+
+    def test_comments_are_the_newest_three_newest_first(self):
+        card = core.attention_cards()[0]
+        self.assertEqual([c["body"] for c in card["comments"]], ["comment 4", "comment 3", "comment 2"])
+        self.assertEqual(card["comments"][0]["author"], "who4")
+
+    def test_card_detail_reads_one_card(self):
+        got = core.card_detail("default", "t1")
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["body"], "Body text")
+        self.assertEqual(len(got["comments"]), 3)
+
+    def test_card_detail_refuses_bad_ids(self):
+        for board, task in (("default", "../x"), ("", "t1"), ("a/b", "t1")):
+            self.assertFalse(core.card_detail(board, task)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
