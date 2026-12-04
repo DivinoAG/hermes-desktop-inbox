@@ -554,10 +554,15 @@ class AnswerCardTests(unittest.TestCase):
             "    if '--body' in rest:\n"
             "        sys.stderr.write('hermes: error: unrecognized arguments: --body\\n')\n"
             "        sys.exit(2)\n"
+            "    author = 'user'\n"
+            "    if '--author' in rest:\n"
+            "        j = rest.index('--author')\n"
+            "        author = rest[j + 1]\n"
+            "        rest = rest[:j] + rest[j + 2:]\n"
             "    body = ' '.join(rest[1:]) if len(rest) > 1 else ''\n"
             "    c = sqlite3.connect(db)\n"
             "    c.execute('INSERT INTO task_comments (task_id, author, body, created_at) VALUES (?,?,?,?)',\n"
-            "              (rest[0], 'inbox', body, 1))\n"
+            "              (rest[0], author, body, 1))\n"
             "    c.commit(); c.close()\n"
             "if 'unblock' in argv and os.environ.get('FAKE_UNBLOCK_NOOP') != '1':\n"
             "    c = sqlite3.connect(db)\n"
@@ -603,6 +608,25 @@ class AnswerCardTests(unittest.TestCase):
             got = core.answer_card("default", "t1", "now")
         self.assertFalse(got["ok"])
         self.assertIn("blocked", got["error"])
+
+    def _comment_author(self):
+        import sqlite3
+        conn = sqlite3.connect(self.home / "kanban.db")
+        row = conn.execute("SELECT author FROM task_comments WHERE task_id = 't1'").fetchone()
+        conn.close()
+        return row[0] if row else None
+
+    def test_answer_is_attributed_to_the_configured_user(self):
+        with with_settings(user_name="Andre"):
+            self.assertTrue(core.answer_card("default", "t1", "now")["ok"])
+        self.assertEqual(self._comment_author(), "Andre")
+        self.assertIn("--author", self._argv()[0])
+
+    def test_answer_without_a_name_leaves_the_cli_default(self):
+        with with_settings(user_name=""):
+            self.assertTrue(core.answer_card("default", "t1", "now")["ok"])
+        self.assertNotIn("--author", self._argv()[0])
+        self.assertEqual(self._comment_author(), "user")
 
 
 if __name__ == "__main__":
