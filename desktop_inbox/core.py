@@ -581,7 +581,9 @@ def answer_card(board: str, task_id: str, text: str) -> dict:
         return {"ok": False, "error": "empty answer"}
     try:
         comment = subprocess.run(
-            [hermes_bin(), "kanban", "--board", board, "comment", task_id, "--body", f"ANSWER: {answer}"],
+            # `hermes kanban comment <task_id> <text...>` takes the body positionally; `--body`
+            # is not a flag and the CLI exits 2 on it.
+            [hermes_bin(), "kanban", "--board", board, "comment", task_id, f"ANSWER: {answer}"],
             capture_output=True, text=True, timeout=60)
     except Exception as exc:  # never raise out to the handler
         return {"ok": False, "error": f"comment failed: {exc}"}

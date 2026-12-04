@@ -66,6 +66,9 @@ async function fetchItems(all) {
 }
 const refresh = () => queryClient.invalidateQueries({ queryKey: [ID] })
 const openChat = id => id && host.openSession(id, { intent: 'tab' })
+// A card with no chat has one destination: the board itself. There is no per-card deep link in
+// the kanban plugin (no query or path parameter), so *Open in board* lands on the board.
+const openBoard = () => host.navigate('/kanban')
 const tap = () => haptic('tap')
 
 function useItems(all = false) {
@@ -485,15 +488,19 @@ function WaitingRow({ s, nav, i }) {
 // popover's *Open chat*) opens the conversation, so the keyboard path never pays for a popover it
 // did not ask for. The popover is a Radix popover portaled out of the 300 px column, so it escapes
 // the dock and stays inside the window on the last row of a long list.
-// A card with no chat has nothing to open: the popover itself is its primary action, so Enter lands
-// here too and *Open chat* is not rendered at all.
+// A card with no chat has no conversation to open: the popover shows *Open in board* instead, and
+// Enter keeps going to the board as it did before the popover existed.
 function CardRow({ card, nav, act, i, detail, onDetailChange }) {
   const kind = card.block_kind ? card.block_kind.replace('_', ' ') : 'blocked'
   const what = card.status === 'triage' ? 'Triage' : kind[0].toUpperCase() + kind.slice(1)
   const board = card.board && card.board !== 'default' && jsx('span', { className: 'ibx-tag', children: card.board }, 'board')
   const key = cardKey(card)
-  // No chat, no open target: this row's action is its own popover, never a trip to the board.
-  const openCard = () => (card.chat_id ? openChat(card.chat_id) : onDetailChange(key))
+  // The one "open" this card has: its chat, or the board when there is none.
+  const openCard = () => (card.chat_id ? openChat(card.chat_id) : openBoard())
+  // The popover's action mirrors that: *Open chat* with a conversation, *Open in board* without.
+  const openAction = card.chat_id
+    ? { icon: 'comment-discussion', label: 'Open chat', run: () => { onDetailChange(null); openChat(card.chat_id) } }
+    : { icon: 'project', label: 'Open in board', run: () => { onDetailChange(null); openBoard() } }
   // Radix needs a DOM node to anchor on, and Esc must put the caret back on the row itself.
   const anchor = useRef(null)
   const focusRow = () =>
@@ -540,10 +547,10 @@ function CardRow({ card, nav, act, i, detail, onDetailChange }) {
           e.preventDefault() // not the anchor: back to the row, where j/k/e live
           focusRow()
         },
-        // `null` when the card has no chat: CardDetail then renders no *Open chat* action.
+        // `openAction` is *Open chat* for a card with a conversation and *Open in board* otherwise.
         children: jsx(CardDetail, {
           card,
-          onOpenChat: card.chat_id ? () => { onDetailChange(null); openCard() } : null,
+          openAction,
           // An answer closes the popover; the refetch that follows is what removes the row.
           onAnswered: () => onDetailChange(null)
         })
@@ -575,7 +582,7 @@ const DECISION_BUTTONS = 4
 const asDecision = value =>
   value && Array.isArray(value.options) && value.options.length >= 2 ? value : null
 
-function CardDetail({ card, onOpenChat, onAnswered }) {
+function CardDetail({ card, openAction, onAnswered }) {
   const [detail, setDetail] = useState(null)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -783,8 +790,8 @@ function CardDetail({ card, onOpenChat, onAnswered }) {
       jsxs('div', {
         className: 'ibx-detail-actions',
         children: [
-          // A card with no chat has nothing to open, so the action is not rendered at all.
-          onOpenChat && action('chat', 'comment-discussion', 'Open chat', onOpenChat),
+          // The card's one "open": its chat, or the board when it has no conversation.
+          openAction && action('open', openAction.icon, openAction.label, openAction.run),
           // Only when the folder is still there: the backend answers `workspace_exists`, the
           // renderer has no filesystem of its own.
           shown.workspace_exists && action('folder', 'folder-opened', 'Open folder', reveal),
@@ -1268,7 +1275,7 @@ function TasksSection() {
 const HINTS = {
   default: ['j k move', ' · ', '↵ open', ' · ', 'e done', ' · ', 's snooze', ' · ', 'z undo'],
   // A card has a details popover of its own: Space shows it, Enter opens the chat when the card has
-  // one and the same popover when it has none.
+  // one and the kanban board when it has none.
   card: ['j k move', ' · ', 'space details', ' · ', '↵ open', ' · ', 'e archive', ' · ', 'z undo'],
   group: ['↵ fold']
 }
@@ -1355,9 +1362,9 @@ function InboxPane() {
     key: cardKey(c),
     kind: 'card',
     detail: true,
-    // A card with no chat opens its own popover on Enter, the same as Space: the board is where the
-    // user would have to hunt for the card they are already looking at.
-    open: c.chat_id ? () => openChat(c.chat_id) : () => setDetail(cardKey(c)),
+    // Enter opens the chat when the card has one; a chatless card goes to the board, as it did
+    // before the popover existed. Space and a click always open the popover.
+    open: c.chat_id ? () => openChat(c.chat_id) : openBoard,
     done: () => act.current.archiveCard(c)
   })
   const order = [
