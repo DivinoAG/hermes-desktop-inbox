@@ -150,3 +150,75 @@ class MirrorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReplyAndConcurrencyTests(unittest.TestCase):
+    """A thread reply is context, not a decision; and one press at a time per card."""
+
+    def setUp(self):
+        import threading
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "mirror.db"
+        self.cards = [card(decision={"question": "does it work?", "options": ["Yes, ship it", "No"]})]
+        self.archived, self.answered, self.commented = [], [], []
+        self.started = threading.Event()
+        self.release = threading.Event()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, hold_answer=False):
+        def answer(board, task_id, text, author=""):
+            if hold_answer:
+                self.started.set()
+                self.release.wait(5)
+            self.answered.append((board, task_id, text, author))
+            return {"ok": True}
+
+        return Mirror(self.db, cards=lambda: list(self.cards),
+                      archive=lambda b, t: self.archived.append((b, t)) or {"ok": True},
+                      answer=answer,
+                      comment=lambda b, t, text, author="": self.commented.append((b, t, text, author)) or {"ok": True},
+                      keep_resolved=lambda: False)
+
+    def test_a_thread_reply_comments_without_settling(self):
+        surface = FakeSurface()
+        mirror = self.build()
+        mirror.sync([surface])
+        got = mirror.handle_action("fake", "default", "t1", "comment",
+                                   who="kemwer", text="what does X mean?")
+        self.assertTrue(got["ok"])
+        self.assertEqual(self.commented, [("default", "t1", "what does X mean?", "kemwer")])
+        self.assertEqual(self.answered, [])
+
+    def test_a_second_press_while_one_is_running_is_refused(self):
+        import threading
+        surface = FakeSurface()
+        mirror = self.build(hold_answer=True)
+        mirror.sync([surface])
+        first = threading.Thread(target=lambda: mirror.handle_action(
+            "fake", "default", "t1", "answer", who="kemwer", text="Yes, ship it"), daemon=True)
+        first.start()
+        self.assertTrue(self.started.wait(5), "the first answer never started")
+        second = mirror.handle_action("fake", "default", "t1", "answer", who="kemwer", text="No")
+        self.release.set()
+        first.join(5)
+        self.assertFalse(second["ok"])
+        self.assertIn("already", second["error"].lower())
+        self.assertEqual(len(self.answered), 1)
+
+    def test_the_thread_seed_says_each_thing_once(self):
+        from desktop_inbox.surfaces import MirrorItem, render_seed
+        item = MirrorItem(board="default", task_id="t1", title="Card t1", project="Alacrine",
+                          status="blocked", reason="needs a call", chat_id=None,
+                          decision={"question": "does it work?", "options": ["Yes, ship it", "No"]})
+        text = render_seed(item)
+        self.assertEqual(text.count("does it work?"), 1)
+        self.assertEqual(text.count("Yes, ship it"), 1)
+        self.assertIn("1. Yes, ship it", text)
+        self.assertIn("Alacrine", text)
+        self.assertNotIn("Decision:", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
