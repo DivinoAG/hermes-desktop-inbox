@@ -118,8 +118,9 @@ class DiscordSurface:
         message = channel.get_partial_message(int(ref.message_id))
         try:
             # view=None removes the buttons: a resolved post must not stay clickable.
-            await message.edit(content=_render(item, resolved=resolved), view=None,
-                               allowed_mentions=discord.AllowedMentions.none())
+            await message.edit(content=_render(item, resolved=resolved,
+                                              actor=getattr(ref, "actor", "") or ""),
+                               view=None, allowed_mentions=discord.AllowedMentions.none())
         except discord.NotFound:
             return  # already gone
 
@@ -304,10 +305,12 @@ def _build_views(discord, surface: DiscordSurface):
 # ── rendering ────────────────────────────────────────────────────────────
 
 
-def _render(item: MirrorItem, resolved: bool = False) -> str:
+def _render(item: MirrorItem, resolved: bool = False, actor: str = "") -> str:
     title = item.title or item.task_id
     if resolved:
-        head = "✓ resolved" + (f" · {item.project}" if item.project else "")
+        head = f"✓ answered by {actor}" if actor else "✓ resolved"
+        if item.project:
+            head += f" · {item.project}"
         return _clip(f"~~{title}~~\n{head} · `{item.board}`")
     lines = [f"**{title}**"]
     meta = " · ".join(part for part in (f"`{item.board}`", item.project, item.status) if part)

@@ -7,8 +7,10 @@ One sqlite table, `$HERMES_HOME/inbox-mirror.db`:
 
 `sync()` reconciles `attention_cards()` against that table: a card with no row is posted once, a
 row whose card is live is reused untouched, and a row whose card left attention is deleted (or
-edited to a resolved log, per the owner's matrix). The pane stays the source of truth; this is a
-window onto it.
+edited to a resolved log, per the owner's matrix). A card that has been posted, resolved and then
+comes back into attention gets a **new** post — the old row is retired first — so a live card never
+sits behind a struck-through "resolved" line. The pane stays the source of truth; this is a window
+onto it.
 
 The resolution matrix (spec § F6), one table so the code has no fourth branch:
 
@@ -42,10 +44,21 @@ CREATE TABLE IF NOT EXISTS mirror (
     state      TEXT NOT NULL DEFAULT 'posted',
     title      TEXT NOT NULL DEFAULT '',
     project    TEXT NOT NULL DEFAULT '',
+    actor      TEXT NOT NULL DEFAULT '',
     posted_at  REAL NOT NULL,
     PRIMARY KEY (surface, board, task_id)
 )
 """
+
+# Columns added after the first release. `CREATE TABLE IF NOT EXISTS` leaves an existing table
+# alone, so a db written by an older build gains them here instead of failing every INSERT.
+_MIGRATIONS = (
+    ("title", "TEXT NOT NULL DEFAULT ''"),
+    ("project", "TEXT NOT NULL DEFAULT ''"),
+    ("actor", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_COLUMNS = "surface, board, task_id, message_id, thread_id, state, title, project, actor"
 
 
 class Mirror:
@@ -70,32 +83,37 @@ class Mirror:
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute(SCHEMA)
+            have = {row["name"] for row in conn.execute("PRAGMA table_info(mirror)")}
+            for column, decl in _MIGRATIONS:
+                if column not in have:
+                    conn.execute(f"ALTER TABLE mirror ADD COLUMN {column} {decl}")
 
     def _rows(self, surface_name: str) -> list[MirrorRef]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
-                " FROM mirror WHERE surface = ? ORDER BY posted_at", (surface_name,)).fetchall()
+                f"SELECT {_COLUMNS} FROM mirror WHERE surface = ? ORDER BY posted_at",
+                (surface_name,)).fetchall()
         return [MirrorRef(**dict(r)) for r in rows]
 
     def _row(self, surface_name: str, board: str, task_id: str) -> MirrorRef | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
-                " FROM mirror WHERE surface = ? AND board = ? AND task_id = ?",
+                f"SELECT {_COLUMNS} FROM mirror WHERE surface = ? AND board = ? AND task_id = ?",
                 (surface_name, board, task_id)).fetchone()
         return MirrorRef(**dict(row)) if row else None
 
-    def _insert(self, surface_name: str, item: MirrorItem, message_id) -> None:
+    def _insert(self, surface_name: str, item: MirrorItem, message_id, actor: str = "") -> None:
         with self._connect() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO mirror"
-                " (surface, board, task_id, message_id, thread_id, state, title, project, posted_at)"
-                " VALUES (?, ?, ?, ?, NULL, 'posted', ?, ?, ?)",
+                " (surface, board, task_id, message_id, thread_id, state, title, project, actor,"
+                " posted_at)"
+                " VALUES (?, ?, ?, ?, NULL, 'posted', ?, ?, ?, ?)",
                 (surface_name, item.board, item.task_id, str(message_id), item.title, item.project,
-                 time.time()))
+                 str(actor or ""), time.time()))
 
-    def _set(self, ref: MirrorRef, *, state: str | None = None, thread_id=None) -> None:
+    def _set(self, ref: MirrorRef, *, state: str | None = None, thread_id=None,
+             actor: str | None = None) -> None:
         with self._connect() as conn:
             if state is not None:
                 conn.execute("UPDATE mirror SET state = ? WHERE surface = ? AND board = ? AND task_id = ?",
@@ -103,6 +121,9 @@ class Mirror:
             if thread_id is not None:
                 conn.execute("UPDATE mirror SET thread_id = ? WHERE surface = ? AND board = ? AND task_id = ?",
                              (str(thread_id), ref.surface, ref.board, ref.task_id))
+            if actor is not None:
+                conn.execute("UPDATE mirror SET actor = ? WHERE surface = ? AND board = ? AND task_id = ?",
+                             (str(actor), ref.surface, ref.board, ref.task_id))
 
     def _drop(self, ref: MirrorRef) -> None:
         with self._connect() as conn:
@@ -114,15 +135,13 @@ class Mirror:
         with self._connect() as conn:
             if message_id is not None:
                 row = conn.execute(
-                    "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
-                    " FROM mirror WHERE surface = ? AND message_id = ?",
+                    f"SELECT {_COLUMNS} FROM mirror WHERE surface = ? AND message_id = ?",
                     (surface_name, str(message_id))).fetchone()
                 if row:
                     return MirrorRef(**dict(row))
             if thread_id is not None:
                 row = conn.execute(
-                    "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
-                    " FROM mirror WHERE surface = ? AND thread_id = ?",
+                    f"SELECT {_COLUMNS} FROM mirror WHERE surface = ? AND thread_id = ?",
                     (surface_name, str(thread_id))).fetchone()
                 if row:
                     return MirrorRef(**dict(row))
@@ -157,13 +176,23 @@ class Mirror:
         live = {item.key: item for item in items}
         stored = {ref.key: ref for ref in self._rows(surface.name)}
         for key, item in live.items():
-            if key in stored:
-                continue  # one post per card per surface: reuse, never re-post
-            message_id = surface.post(item)
-            if message_id is None or message_id == "":
-                raise RuntimeError(f"{surface.name}: post() returned no message id for {key}")
-            self._insert(surface.name, item, message_id)
-            result["posted"] += 1
+            ref = stored.get(key)
+            if ref is None:
+                self._publish(surface, item, result)
+                continue
+            if ref.state not in TERMINAL_STATES:
+                continue  # one post per card per surface: a live row is reused, never re-posted
+            # The card came back after its resolution was applied. That is a new post, not a
+            # resurrection: retire the struck-through log first, or the channel keeps saying
+            # "resolved" about a card that is waiting to be answered right now.
+            if surface.delete(ref):
+                self._drop(ref)
+                self._publish(surface, item, result)
+                result["deleted"] += 1
+            else:  # no Manage Messages: re-render the log as a live, pressable post
+                surface.update(ref, item, resolved=False)
+                self._set(ref, state="posted", actor="")
+                result["posted"] += 1
         keep = bool(self._keep())
         for key, ref in list(stored.items()):
             if key in live or ref.state in TERMINAL_STATES:
@@ -180,6 +209,13 @@ class Mirror:
                 surface.update(ref, gone, resolved=True)
                 self._set(ref, state="resolved")
                 result["kept"] += 1
+
+    def _publish(self, surface, item: MirrorItem, result: dict) -> None:
+        message_id = surface.post(item)
+        if message_id is None or message_id == "":
+            raise RuntimeError(f"{surface.name}: post() returned no message id for {item.key}")
+        self._insert(surface.name, item, message_id)
+        result["posted"] += 1
 
     # ── actions from a surface ───────────────────────────────────────────
 
@@ -206,7 +242,13 @@ class Mirror:
                 answer = " ".join(str(text or "").split())
                 if not answer:
                     return {"ok": False, "error": "empty answer"}
-                return _outcome(self._answer(board, task_id, answer, author=who))
+                out = _outcome(self._answer(board, task_id, answer, author=who))
+                if out.get("ok") and str(who or "").strip():
+                    # Remember the name for the `✓ answered by <user>` line when the post resolves.
+                    ref = self._row(surface_name, board, task_id)
+                    if ref is not None:
+                        self._set(ref, actor=str(who).strip()[:64])
+                return out
             if verb == "open":
                 surface = self._surfaces.get(surface_name)
                 if surface is None:

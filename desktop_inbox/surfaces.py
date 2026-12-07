@@ -8,7 +8,8 @@ A surface is anything with:
 
   ``name``                                    the registry key, e.g. ``"discord"``
   ``post(item) -> str``                       publish one card, return the message id
-  ``update(ref, item, resolved=False)``       edit a post (``resolved=True`` = struck-through log)
+  ``update(ref, item, resolved=False)``       edit a post (``resolved=True`` = struck-through log;
+                                              ``ref.actor`` names who answered, when known)
   ``delete(ref) -> bool``                     remove a post; ``False`` = the platform refused
   ``open_thread(ref, item) -> str | None``    a thread on that post, if the card is a decision
 
@@ -76,6 +77,7 @@ class MirrorRef:
     state: str = "posted"  # posted | resolved | kept
     title: str = ""
     project: str = ""
+    actor: str = ""  # who answered it in chat, for the `✓ answered by <user>` log line
 
     @property
     def key(self) -> tuple[str, str]:
@@ -134,7 +136,7 @@ def fire_registration_hook() -> list[str]:
     if not _hook_fired:
         _hook_fired = True
         try:
-            from hermes_cli.plugins import invoke_hook
+            from hermes_cli.lifecycle import invoke_hook
             invoke_hook(HOOK, register=register_surface, surfaces=_REGISTRY)
         except Exception:
             pass  # no plugin host (a bare script, the unit tests): the registry stays as built
