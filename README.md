@@ -169,6 +169,8 @@ plugins:
 | `settle_after_minutes` | int | `15` | Minutes after its card is done before an item closes itself. |
 | `group_by_project` | bool | `true` | Group the cards that need you under a header per project. |
 | `inbox_dir` | str | `""` | Folder that groups the items as a Desktop project. Empty means `HERMES_HOME/inbox`. |
+| `discord_channel` | str | `""` | Channel name or id that mirrors the cards that need you. Empty means the mirror is off. |
+| `discord_keep_resolved` | bool | `false` | Keep a resolved card as a struck-through post instead of deleting it. |
 | `webhook_enabled` | bool | `false` | Start the webhook listener on 127.0.0.1. |
 | `webhook_port` | int | `8788` | Port of the webhook listener. |
 | `github_login` | str | `""` | Whose review requests become items. Empty asks `gh api user` once. |
@@ -225,6 +227,29 @@ The listener binds to localhost only. To receive events from outside (for exampl
 `webhook_token` for `/item` first: a tunnel makes the listener reachable by anyone online. Raw
 payloads are kept in `<inbox folder>/webhook-log/`.
 
+## Discord mirror
+
+Optional, off by default: with `discord_channel` set (a channel name or id), every card that needs
+you is posted once into that channel with **Archive** and **Open** buttons, using the Discord bot
+Hermes already runs — no second bot, no token. **Open** starts a thread on the post; a card with a
+`Decision:` block shows one button per option there, and a plain reply in the thread is filed as
+`ANSWER:` on the card under your Discord name. When the card leaves the pane (archived, answered,
+unblocked) its post goes away.
+
+The bot needs three permissions in that channel:
+
+| Permission | Why |
+|---|---|
+| `Send Messages` | post the card |
+| `Create Public Threads` | the **Open** thread |
+| `Manage Messages` | delete the post when the card is resolved |
+
+Without `Manage Messages` deletion is refused and the post is edited to a struck-through line with
+its buttons removed instead. `discord_keep_resolved: true` keeps that resolved line on purpose, as a
+log of what you were asked and how you answered. The mapping between cards and messages lives in
+`HERMES_HOME/inbox-mirror.db`; the pane stays the source of truth and the channel is a window onto
+it.
+
 ## What the plugin reads, writes and runs
 
 - **Reads** `state.db` (read-only SQL) for the item conversations, `cron/jobs.json` and
@@ -232,11 +257,13 @@ payloads are kept in `<inbox folder>/webhook-log/`.
 - **Writes** session changes only through Hermes's public `SessionDB` methods: title, folder,
   archive state, the hidden flag on an item's opening message and its first Hermes message. It
   writes its own files (`tasks.json`, `snooze.json`, `.settled.json`, `.seeds/`, `webhook-log/`) in the inbox
-  folder.
+  folder, and `HERMES_HOME/inbox-mirror.db` (which card is which chat message) when the Discord
+  mirror is on.
 - **Runs** `hermes chat` once per new item (one model turn, to write the ask line; it never inherits YOLO or auto-approve mode from its parent),
   `hermes kanban archive` when you archive a card from the pane, and `gh api user` once when the
   webhook needs your GitHub login and `github_login` is empty.
-- **Network**: none of its own. With the webhook on, it listens on 127.0.0.1 only.
+- **Network**: none of its own. With the webhook on, it listens on 127.0.0.1 only. With the Discord
+  mirror on, it posts through the bot the gateway already runs (same token, same connection).
 - No telemetry, no stored credentials (secrets come from Hermes's secret store).
 
 ## About the design

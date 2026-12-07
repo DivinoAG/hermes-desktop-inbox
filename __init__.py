@@ -7,11 +7,13 @@ lives in desktop/plugin.js and its backend in dashboard/plugin_api.py.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import time
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
+log = logging.getLogger(__name__)
 
 USAGE = """examples:
   hermes desktop-inbox new --type read --title "Morning brief" --source morning-brief --body-file brief.md
@@ -192,3 +194,10 @@ def register(ctx):
     for child in sorted(skills_dir.iterdir()) if skills_dir.is_dir() else []:
         if (child / "SKILL.md").exists():
             ctx.register_skill(child.name, child / "SKILL.md")
+    # The chat mirror (spec § F6) is off unless `discord_channel` is set; desktop_inbox/__init__.py
+    # owns the handler registration and the 60 s loop.
+    try:
+        from .desktop_inbox import start_mirror
+        start_mirror(ctx)
+    except Exception:
+        log.exception("desktop-inbox: could not start the chat mirror")

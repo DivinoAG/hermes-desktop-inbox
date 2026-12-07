@@ -1,0 +1,246 @@
+"""The mirror loop: attention cards out to chat surfaces, and the actions back.
+
+One sqlite table, `$HERMES_HOME/inbox-mirror.db`:
+
+    mirror(surface, board, task_id, message_id, thread_id, state, title, project, posted_at,
+           PRIMARY KEY(surface, board, task_id))
+
+`sync()` reconciles `attention_cards()` against that table: a card with no row is posted once, a
+row whose card is live is reused untouched, and a row whose card left attention is deleted (or
+edited to a resolved log, per the owner's matrix). The pane stays the source of truth; this is a
+window onto it.
+
+The resolution matrix (spec § F6), one table so the code has no fourth branch:
+
+    keep_resolved false + delete works     -> delete the post
+    keep_resolved false + delete refused   -> edit to resolved
+    keep_resolved true                     -> edit to resolved, thread kept
+
+Actions arrive from a surface's callbacks through `handle_action()`, which is the only place that
+touches the card: `archive_card`, `answer_card`, or `open_thread`. Nothing here writes to a board.
+"""
+from __future__ import annotations
+
+import sqlite3
+import threading
+import time
+from pathlib import Path
+
+from .surfaces import ChatSurface, MirrorItem, MirrorRef
+
+# A row in one of these states already had its resolution applied; the card may come back
+# (unblocked and blocked again) and that is a new post, not a resurrection of this one.
+TERMINAL_STATES = ("resolved", "kept")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS mirror (
+    surface    TEXT NOT NULL,
+    board      TEXT NOT NULL,
+    task_id    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    thread_id  TEXT,
+    state      TEXT NOT NULL DEFAULT 'posted',
+    title      TEXT NOT NULL DEFAULT '',
+    project    TEXT NOT NULL DEFAULT '',
+    posted_at  REAL NOT NULL,
+    PRIMARY KEY (surface, board, task_id)
+)
+"""
+
+
+class Mirror:
+    def __init__(self, db_path, *, cards, archive, answer, keep_resolved=None):
+        self.db_path = Path(db_path)
+        self._cards = cards
+        self._archive = archive
+        self._answer = answer
+        self._keep = keep_resolved or (lambda: False)
+        self._surfaces: dict[str, ChatSurface] = {}
+        self._lock = threading.Lock()  # the loop thread and a button press both sync
+        self._init_db()
+
+    # ── store ────────────────────────────────────────────────────────────
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(SCHEMA)
+
+    def _rows(self, surface_name: str) -> list[MirrorRef]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
+                " FROM mirror WHERE surface = ? ORDER BY posted_at", (surface_name,)).fetchall()
+        return [MirrorRef(**dict(r)) for r in rows]
+
+    def _row(self, surface_name: str, board: str, task_id: str) -> MirrorRef | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
+                " FROM mirror WHERE surface = ? AND board = ? AND task_id = ?",
+                (surface_name, board, task_id)).fetchone()
+        return MirrorRef(**dict(row)) if row else None
+
+    def _insert(self, surface_name: str, item: MirrorItem, message_id) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO mirror"
+                " (surface, board, task_id, message_id, thread_id, state, title, project, posted_at)"
+                " VALUES (?, ?, ?, ?, NULL, 'posted', ?, ?, ?)",
+                (surface_name, item.board, item.task_id, str(message_id), item.title, item.project,
+                 time.time()))
+
+    def _set(self, ref: MirrorRef, *, state: str | None = None, thread_id=None) -> None:
+        with self._connect() as conn:
+            if state is not None:
+                conn.execute("UPDATE mirror SET state = ? WHERE surface = ? AND board = ? AND task_id = ?",
+                             (state, ref.surface, ref.board, ref.task_id))
+            if thread_id is not None:
+                conn.execute("UPDATE mirror SET thread_id = ? WHERE surface = ? AND board = ? AND task_id = ?",
+                             (str(thread_id), ref.surface, ref.board, ref.task_id))
+
+    def _drop(self, ref: MirrorRef) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM mirror WHERE surface = ? AND board = ? AND task_id = ?",
+                         (ref.surface, ref.board, ref.task_id))
+
+    def ref_for(self, surface_name: str, *, message_id=None, thread_id=None) -> MirrorRef | None:
+        """The row behind a chat message or thread — how a button press finds its card."""
+        with self._connect() as conn:
+            if message_id is not None:
+                row = conn.execute(
+                    "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
+                    " FROM mirror WHERE surface = ? AND message_id = ?",
+                    (surface_name, str(message_id))).fetchone()
+                if row:
+                    return MirrorRef(**dict(row))
+            if thread_id is not None:
+                row = conn.execute(
+                    "SELECT surface, board, task_id, message_id, thread_id, state, title, project"
+                    " FROM mirror WHERE surface = ? AND thread_id = ?",
+                    (surface_name, str(thread_id))).fetchone()
+                if row:
+                    return MirrorRef(**dict(row))
+        return None
+
+    # ── the loop ─────────────────────────────────────────────────────────
+
+    def sync(self, surfaces_=None) -> dict:
+        """Reconcile every surface against `attention_cards()`. Never raises for a surface: one
+        failing platform must not stop another."""
+        result = {"posted": 0, "deleted": 0, "kept": 0, "errors": 0}
+        targets = [s for s in (surfaces_ if surfaces_ is not None else self._surfaces.values()) if s]
+        try:
+            items = [MirrorItem.from_card(c) for c in self._cards() or ()]
+        except Exception:
+            result["errors"] += 1
+            return result
+        with self._lock:
+            for surface in targets:
+                name = str(getattr(surface, "name", "") or "")
+                if not name:
+                    result["errors"] += 1
+                    continue
+                self._surfaces[name] = surface
+                try:
+                    self._sync_surface(surface, items, result)
+                except Exception:
+                    result["errors"] += 1
+        return result
+
+    def _sync_surface(self, surface, items: list[MirrorItem], result: dict) -> None:
+        live = {item.key: item for item in items}
+        stored = {ref.key: ref for ref in self._rows(surface.name)}
+        for key, item in live.items():
+            if key in stored:
+                continue  # one post per card per surface: reuse, never re-post
+            message_id = surface.post(item)
+            if message_id is None or message_id == "":
+                raise RuntimeError(f"{surface.name}: post() returned no message id for {key}")
+            self._insert(surface.name, item, message_id)
+            result["posted"] += 1
+        keep = bool(self._keep())
+        for key, ref in list(stored.items()):
+            if key in live or ref.state in TERMINAL_STATES:
+                continue
+            gone = MirrorItem(board=ref.board, task_id=ref.task_id, title=ref.title, project=ref.project)
+            if keep:
+                surface.update(ref, gone, resolved=True)
+                self._set(ref, state="kept")
+                result["kept"] += 1
+            elif surface.delete(ref):
+                self._drop(ref)
+                result["deleted"] += 1
+            else:  # no Manage Messages, or the platform cannot delete: keep the log, kill the buttons
+                surface.update(ref, gone, resolved=True)
+                self._set(ref, state="resolved")
+                result["kept"] += 1
+
+    # ── actions from a surface ───────────────────────────────────────────
+
+    def card(self, board: str, task_id: str) -> dict | None:
+        """One live attention card, read through `attention_cards()`. None when it is gone."""
+        try:
+            return next((c for c in self._cards() or ()
+                         if str(c.get("board")) == str(board) and str(c.get("id")) == str(task_id)), None)
+        except Exception:
+            return None
+
+    def handle_action(self, surface_name: str, board: str, task_id: str, action: str,
+                      who: str = "", text: str = "") -> dict:
+        """Apply one action a person took in chat. An unknown card is refused before any backend
+        call, so a stale button cannot archive something else."""
+        card = self.card(board, task_id)
+        if card is None:
+            return {"ok": False, "error": "no such card (it was already resolved)"}
+        verb = str(action or "").strip().lower()
+        try:
+            if verb == "archive":
+                return _outcome(self._archive(board, task_id))
+            if verb == "answer":
+                answer = " ".join(str(text or "").split())
+                if not answer:
+                    return {"ok": False, "error": "empty answer"}
+                return _outcome(self._answer(board, task_id, answer, author=who))
+            if verb == "open":
+                surface = self._surfaces.get(surface_name)
+                if surface is None:
+                    return {"ok": False, "error": f"no surface named {surface_name!r}"}
+                ref = self._row(surface_name, board, task_id)
+                if ref is None:
+                    return {"ok": False, "error": "that card is not mirrored"}
+                thread_id = surface.open_thread(ref, MirrorItem.from_card(card))
+                if not thread_id:
+                    return {"ok": False, "error": "could not open a thread"}
+                self._set(ref, thread_id=thread_id)
+                return {"ok": True, "thread_id": str(thread_id)}
+            return {"ok": False, "error": f"unknown action {verb!r}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+def _outcome(value) -> dict:
+    """`core.*` returns ``{"ok": bool, "error": str}``; normalise, never leak extra fields."""
+    if isinstance(value, dict):
+        out: dict = {"ok": bool(value.get("ok"))}
+        if value.get("error"):
+            out["error"] = str(value["error"])
+        return out
+    return {"ok": bool(value)}
+
+
+def default(db_path=None) -> Mirror:
+    """The production mirror: real cards, real actions, the manifest's settings."""
+    from . import core, settings
+    return Mirror(
+        db_path or (settings.hermes_home() / "inbox-mirror.db"),
+        cards=core.attention_cards,
+        archive=core.archive_card,
+        answer=core.answer_card,
+        keep_resolved=lambda: bool(settings.get("discord_keep_resolved", False)),
+    )

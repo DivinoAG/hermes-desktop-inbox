@@ -75,6 +75,20 @@ config_schema:
     default: ""
     label: Inbox folder
     description: Folder that groups the item conversations as a Desktop project. Empty means HERMES_HOME/inbox.
+  discord_channel:
+    type: str
+    default: ""
+    label: Discord channel mirror
+    description: >-
+      Name or id of the channel that mirrors the cards that need you. Empty means the mirror is
+      off. The channel is resolved from the running bot's cache, so the name is enough.
+  discord_keep_resolved:
+    type: bool
+    default: false
+    label: Keep resolved Discord posts
+    description: >-
+      Keep a resolved card as a struck-through log in the channel instead of deleting its post.
+      The buttons are removed either way.
   webhook_enabled:
     type: bool
     default: false
