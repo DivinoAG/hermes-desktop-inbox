@@ -131,10 +131,8 @@ _hook_fired = False
 # The title is the thread's own name, the raw `Decision:` block never leaves the card, and the
 # buttons below the seed carry the option labels only.
 
-SEED_INSTRUCTION = ("*Pick an option below to decide, or reply here to ask or add context. "
-                    "Replies don't settle the card.*")
-SEED_INSTRUCTION_NO_OPTIONS = ("*Reply here to ask or add context — it is filed as a comment on "
-                               "the card. Replies don't settle the card.*")
+SEED_INSTRUCTION = "*Pick an option below, or reply with your answer — a reply settles the card.*"
+SEED_INSTRUCTION_NO_OPTIONS = "*Reply with your answer — a reply settles the card.*"
 _HINT_SEP = " — "
 _DECISION_LINE = re.compile(r"\s*Decision:\s*\S")
 _BULLET_LINE = re.compile(r"\s*[-*]\s+\S")

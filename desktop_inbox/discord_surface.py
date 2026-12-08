@@ -327,32 +327,35 @@ class DiscordSurface:
     async def _on_message(self, message) -> None:
         import discord
         # Anything this bot wrote — its post, the thread seed, its receipts, its error lines —
-        # is never a reply from a person: commenting it back would loop the channel into the card.
+        # is never a reply from a person. Checked before anything else, so a receipt or an error
+        # line can never be answered back into the card.
         if message.author.bot:
             return
         channel = getattr(message, "channel", None)
         if not isinstance(channel, discord.Thread):
-            return
+            return  # a message on the post itself is not an answer
         ref = self.mirror.ref_for(self.name, thread_id=str(getattr(channel, "id", "") or ""))
         if ref is None:
             return  # not a thread this mirror opened
-        text = (getattr(message, "content", "") or "").strip()
+        text = " ".join((getattr(message, "content", "") or "").split())
         if not text:
+            # Attachment-only, or whitespace: there is nothing to read as an answer, so nothing
+            # settles. Said once — silence would read as a handler that did not fire.
+            await _say(channel, "Could not read an answer from that message.")
             return
         who = _display_name(message.author)
-        # A reply in the thread is context for the card, never the decision: it comments and the
-        # card keeps waiting, so asking a follow-up cannot consume the question.
+        # A reply in the thread is the answer, not a comment: the same path a button takes —
+        # `ANSWER: <text>`, unblock, read-back, ✓ line, thread archived + locked, post gone. A
+        # comment on a blocked card wakes nobody (the worker reads comments only once the card
+        # is unblocked), so a reply that does not settle the card is noise.
         got = await asyncio.to_thread(self.mirror.handle_action, self.name, ref.board, ref.task_id,
-                                      "comment", who, text)
-        if got.get("ok"):
-            # The ✅ on the person's own message is the whole acknowledgement: no text, no
-            # ephemeral, nothing left in the channel once the comment is on the card.
-            try:
-                await message.add_reaction("✅")
-            except Exception:
-                log.warning("discord: could not acknowledge the reply on %s", ref.task_id)
+                                      "answer", who, text)
+        if not got.get("ok"):
+            await _say(channel, f"Could not answer: {got.get('error') or 'unknown error'}")
             return
-        await _say(channel, f"Could not add that to the card: {got.get('error') or 'unknown error'}")
+        log.info("discord: reply answered %s/%s by %s", ref.board, ref.task_id, who)
+        await self._receipt(ref, "answer", text, who)
+        self.request_sync()  # the post goes away now, not at the next tick
 
     def request_sync(self) -> None:
         """Apply the visible consequence immediately (a press should not wait up to a minute)."""
