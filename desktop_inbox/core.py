@@ -610,6 +610,37 @@ def answer_card(board: str, task_id: str, text: str, author: str | None = None) 
                                   " (the ANSWER comment was already posted)"}
 
 
+def comment_card(board: str, task_id: str, text: str, author: str | None = None) -> dict:
+    """Comment on a card without settling it: context, a question, a correction.
+
+    The thread reply is *context*, not the decision — so there is no unblock and no status
+    read-back here. The card keeps waiting and the mirror row keeps its state, which is what
+    keeps the post and its thread open until somebody presses a button.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", board or "") or not re.fullmatch(r"[A-Za-z0-9._-]+", task_id or ""):
+        return {"ok": False, "error": "bad board or card id"}
+    if board not in dict(board_dbs()):
+        return {"ok": False, "error": "no such card"}
+    note = " ".join((text or "").split())
+    if not note:
+        return {"ok": False, "error": "empty comment"}
+    author = " ".join((author or settings.get("user_name") or "").split())
+    if len(author) > 64:
+        return {"ok": False, "error": "author too long"}
+    argv = [hermes_bin(), "kanban", "--board", board, "comment", task_id, note]
+    if author:
+        argv += ["--author", author]
+    try:
+        # Positional body, exactly like `answer_card`: the CLI has no `--body` flag.
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    except Exception as exc:  # never raise out to the handler
+        return {"ok": False, "error": f"comment failed: {exc}"}
+    if proc.returncode != 0:
+        out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+        return {"ok": False, "error": out[-300:] or "the comment could not be posted"}
+    return {"ok": True}
+
+
 # ── snooze ───────────────────────────────────────────────────────────────
 # A snoozed item is archived on purpose and remembered here; wake_due() un-archives it when
 # the time passes (called from list_items, so the pane poll or any CLI list wakes things).

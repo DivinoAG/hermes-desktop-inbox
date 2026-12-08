@@ -13,12 +13,14 @@ A surface is anything with:
   ``delete(ref) -> bool``                     remove a post; ``False`` = the platform refused
   ``open_thread(ref, item) -> str | None``    a thread on that post, if the card is a decision
 
-Actions (archive / open / answer) are *not* part of the surface contract: they arrive from the
-platform's own callbacks, which call ``Mirror.handle_action(...)``. The surface only renders and
-stores; the mirror owns what an action means.
+Actions (archive / open / answer / comment) are *not* part of the surface contract: they arrive
+from the platform's own callbacks, which call ``Mirror.handle_action(...)``. The surface only
+renders and stores; the mirror owns what an action means. ``render_seed(item)`` is the thread's
+opening message, shared by every surface so the wording lives in one place.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -45,6 +47,7 @@ class MirrorItem:
     status: str = ""
     chat_id: str | None = None
     decision: dict | None = None  # {"question": str, "options": [str, ...]} or None
+    body: str = ""                # the card body; its first paragraph is the thread's "problem"
 
     @classmethod
     def from_card(cls, card: dict) -> "MirrorItem":
@@ -58,6 +61,7 @@ class MirrorItem:
             status=str(card.get("status") or ""),
             chat_id=card.get("chat_id"),
             decision=card.get("decision") if isinstance(card.get("decision"), dict) else None,
+            body=str(card.get("body") or ""),
         )
 
     @property
@@ -99,6 +103,82 @@ class ChatSurface(Protocol):
 
 _REGISTRY: dict[str, ChatSurface] = {}
 _hook_fired = False
+
+# ── the thread seed ──────────────────────────────────────────────────────
+# The thread says each thing once: the question, the problem, the options, one instruction.
+# The title is the thread's own name, the raw `Decision:` block never leaves the card, and the
+# buttons below the seed carry the option labels only.
+
+SEED_INSTRUCTION = ("*Pick an option below to decide, or reply here to ask or add context. "
+                    "Replies don't settle the card.*")
+SEED_INSTRUCTION_NO_OPTIONS = ("*Reply here to ask or add context — it is filed as a comment on "
+                               "the card. Replies don't settle the card.*")
+_HINT_SEP = " — "
+_DECISION_LINE = re.compile(r"\s*Decision:\s*\S")
+_BULLET_LINE = re.compile(r"\s*[-*]\s+\S")
+
+
+def option_label(text: str) -> str:
+    """The button label: the part of an option before its " — " hint."""
+    label = str(text or "").strip()
+    return label.split(_HINT_SEP, 1)[0].strip() or label
+
+
+def _strip_decision(text: str) -> str:
+    """Drop a `Decision:` header and its bullets, keeping the prose around it."""
+    kept, skipping = [], False
+    for line in (text or "").splitlines():
+        if _DECISION_LINE.match(line):
+            skipping = True
+            continue
+        if skipping:
+            if not line.strip():
+                skipping = False
+            elif _BULLET_LINE.match(line):
+                continue
+            else:
+                skipping = False
+        kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def problem_text(item) -> str:
+    """The card's first real paragraph; the reason (Decision block stripped) when there is none.
+
+    A paragraph of nothing but markdown headings is not prose — card bodies start with
+    `## What`, and quoting that back helps nobody.
+    """
+    body = str(getattr(item, "body", "") or "")
+    for para in re.split(r"\n\s*\n", body):
+        block = para.strip()
+        if not block:
+            continue
+        lines = [line for line in block.splitlines() if line.strip()]
+        if lines and all(line.lstrip().startswith("#") for line in lines):
+            continue
+        return " ".join(block.split())
+    return " ".join(_strip_decision(str(getattr(item, "reason", "") or "")).split())
+
+
+def render_seed(item: MirrorItem) -> str:
+    """The thread's opening message. Falls back to the title when the card says nothing."""
+    decision = item.decision if isinstance(item.decision, dict) else {}
+    question = " ".join(str(decision.get("question") or "").split())
+    options = [" ".join(str(o).split()) for o in (decision.get("options") or []) if str(o).strip()]
+    blocks = []
+    if item.project:
+        blocks.append(str(item.project))
+    if question:
+        blocks.append(question)
+    problem = problem_text(item)
+    if problem:
+        blocks.append(problem)
+    if options:
+        blocks.append("\n".join(f"{i + 1}. {option}" for i, option in enumerate(options)))
+        blocks.append(SEED_INSTRUCTION)
+    else:
+        blocks.append(SEED_INSTRUCTION_NO_OPTIONS)
+    return "\n\n".join(blocks) or str(item.title or item.task_id)
 
 
 def register_surface(surface: ChatSurface) -> ChatSurface:

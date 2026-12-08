@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from typing import Any
 
 from . import surfaces
 from .surfaces import MirrorItem, MirrorRef
@@ -123,10 +124,17 @@ class DiscordSurface:
                                view=None, allowed_mentions=discord.AllowedMentions.none())
         except discord.NotFound:
             return  # already gone
+        if resolved:
+            await self._close_thread(ref)
 
     async def _delete(self, ref: MirrorRef) -> bool:
         import discord
         channel = await self._ready_channel()
+        # Deleting the post alone leaves the thread alive with an "original message was deleted"
+        # placeholder (observed live), so the thread goes first. If it cannot go, the whole
+        # resolution falls back to the edit path: a struck-through log beats an orphan thread.
+        if not await self._delete_thread(ref):
+            return False
         message = channel.get_partial_message(int(ref.message_id))
         try:
             await message.delete()
@@ -138,18 +146,56 @@ class DiscordSurface:
             return False
         return True
 
+    async def _thread(self, ref: MirrorRef) -> Any:
+        """The thread channel behind a row, from the cache or a fetch. None when it has none."""
+        if not ref.thread_id:
+            return None
+        try:
+            thread_id = int(ref.thread_id)
+        except (TypeError, ValueError):
+            return None
+        getter = getattr(self.bot, "get_channel", None)
+        found = getter(thread_id) if callable(getter) else None
+        return found or await self._fetch_quietly(thread_id)
+
+    async def _delete_thread(self, ref: MirrorRef) -> bool:
+        """Delete the thread explicitly. False = it is still there (no Manage Threads)."""
+        import discord
+        thread = await self._thread(ref)
+        if thread is None:
+            return True
+        try:
+            await thread.delete()
+            return True
+        except discord.NotFound:
+            return True
+        except Exception:
+            log.warning("discord: could not delete thread %s (no Manage Threads?); archiving it",
+                        ref.thread_id)
+            await self._close_thread(ref)
+            return False
+
+    async def _close_thread(self, ref: MirrorRef) -> None:
+        """Keep the thread (the owner wants the log) but make it read-only."""
+        thread = await self._thread(ref)
+        if thread is None:
+            return
+        try:
+            await thread.edit(archived=True, locked=True)
+        except Exception:
+            log.exception("discord: could not archive thread %s", ref.thread_id)
+
     async def _open_thread(self, ref: MirrorRef, item: MirrorItem) -> str | None:
         import discord
         channel = await self._ready_channel()
         if ref.thread_id:
-            existing = (getattr(self.bot, "get_channel", lambda _id: None)(int(ref.thread_id))
-                        or await self._fetch_quietly(int(ref.thread_id)))
+            existing = await self._thread(ref)
             if existing is not None:
                 return str(existing.id)  # pressing Open twice reuses the thread
         message = channel.get_partial_message(int(ref.message_id))
         thread = await message.create_thread(name=_thread_name(item), auto_archive_duration=1440)
         try:
-            await thread.send(content=_seed(item), view=self._options_view(item),
+            await thread.send(content=surfaces.render_seed(item), view=self._options_view(item),
                               allowed_mentions=discord.AllowedMentions.none())
         except Exception:
             log.exception("discord: could not seed thread %s", thread.id)
@@ -170,7 +216,8 @@ class DiscordSurface:
         options = decision.get("options") if isinstance(decision, dict) else None
         if not options:
             return None
-        return self.views[1]([str(o) for o in options[:MAX_OPTIONS]])
+        # Labels only: the " — hint" half of an option belongs in the seed text, not on a button.
+        return self.views[1]([surfaces.option_label(o) or str(o) for o in list(options)[:MAX_OPTIONS]])
 
     # ── actions from Discord ─────────────────────────────────────────────
 
@@ -212,14 +259,76 @@ class DiscordSurface:
             await _reply_error(interaction, "This button does not match the card any more.")
             return
         who = _display_name(getattr(interaction, "user", None))
+        if action != "open":
+            # Kill the buttons before the backend call, not after: `hermes kanban` takes 20-40 s
+            # here, and a live button during that window is what got pressed four times.
+            await self._kill_views(interaction, ref)
         got = await asyncio.to_thread(self.mirror.handle_action, self.name, ref.board, ref.task_id,
                                       action, who, text)
         if not got.get("ok"):
+            if action != "open":
+                await self._restore_views(interaction, ref)  # a refused press must stay pressable
             await _reply_error(interaction, f"Could not {action}: {got.get('error') or 'unknown error'}")
             return
         log.info("discord: %s %s/%s by %s", action, ref.board, ref.task_id, who)
-        if action != "open":
-            self.request_sync()  # the post goes away now, not at the next tick
+        if action == "open":
+            return
+        await self._receipt(ref, action, text, who)
+        self.request_sync()  # the post goes away now, not at the next tick
+
+    async def _kill_views(self, interaction, ref: MirrorRef) -> None:
+        """Remove every button on this card's press message and post. Nothing pressable twice."""
+        import discord
+        channel = await self._ready_channel()
+        try:
+            post = channel.get_partial_message(int(ref.message_id))
+        except (TypeError, ValueError):
+            post = None
+        for message in (getattr(interaction, "message", None), post):
+            if message is None:
+                continue
+            try:
+                await message.edit(view=None)
+            except discord.NotFound:
+                continue
+            except Exception:
+                log.warning("discord: could not remove the buttons on %s",
+                            getattr(message, "id", ref.message_id))
+
+    async def _restore_views(self, interaction, ref: MirrorRef) -> None:
+        """Best effort: undo `_kill_views` when the action was refused, so the card still works."""
+        import discord
+        channel = await self._ready_channel()
+        card = self.mirror.card(ref.board, ref.task_id)
+        pressed = getattr(interaction, "message", None)
+        in_thread = str(getattr(interaction, "channel_id", "")) == str(ref.thread_id or "")
+        try:
+            if in_thread and pressed is not None and card is not None:
+                view = self._options_view(MirrorItem.from_card(card))
+                if view is not None:
+                    await pressed.edit(view=view)
+            await channel.get_partial_message(int(ref.message_id)).edit(view=self.views[0]())
+        except discord.NotFound:
+            pass
+        except Exception:
+            log.warning("discord: could not restore the buttons for %s", ref.message_id)
+
+    async def _receipt(self, ref: MirrorRef, action: str, text: str, who: str) -> None:
+        """One visible receipt line in the thread: `✓ Yes, ship it — kemwer`.
+
+        A real state change, not the ephemeral confirmation we banned: Discord ephemerals linger
+        per user, and a press with no visible result reads as "nothing happened".
+        """
+        import discord
+        channel = await self._ready_channel()
+        choice = "Archived" if action == "archive" else " ".join(str(text or "").split())
+        line = f"✓ {choice} — {who}" if who else f"✓ {choice}"
+        target = await self._thread(ref)
+        try:
+            await (target or channel).send(content=line,
+                                           allowed_mentions=discord.AllowedMentions.none())
+        except Exception:
+            log.warning("discord: could not post the receipt for %s", ref.message_id)
 
     async def _on_message(self, message) -> None:
         import discord
@@ -235,12 +344,12 @@ class DiscordSurface:
         if not text:
             return
         who = _display_name(message.author)
+        # A reply in the thread is context for the card, never the decision: it comments and the
+        # card keeps waiting, so asking a follow-up cannot consume the question.
         got = await asyncio.to_thread(self.mirror.handle_action, self.name, ref.board, ref.task_id,
-                                      "answer", who, text)
+                                      "comment", who, text)
         if not got.get("ok"):
-            await channel.send(f"Could not answer: {got.get('error') or 'unknown error'}")
-            return
-        self.request_sync()
+            await channel.send(f"Could not add that comment: {got.get('error') or 'unknown error'}")
 
     def request_sync(self) -> None:
         """Apply the visible consequence immediately (a press should not wait up to a minute)."""
@@ -306,6 +415,11 @@ def _build_views(discord, surface: DiscordSurface):
 
 
 def _render(item: MirrorItem, resolved: bool = False, actor: str = "") -> str:
+    """The post the thread hangs from: title, project · status, the problem — and nothing twice.
+
+    The question and its options live in the thread seed, so they are not echoed here; the raw
+    `Decision:` block never leaves the card.
+    """
     title = item.title or item.task_id
     if resolved:
         head = f"✓ answered by {actor}" if actor else "✓ resolved"
@@ -316,26 +430,9 @@ def _render(item: MirrorItem, resolved: bool = False, actor: str = "") -> str:
     meta = " · ".join(part for part in (f"`{item.board}`", item.project, item.status) if part)
     if meta:
         lines.append(meta)
-    if item.reason:
-        lines.append(item.reason)
-    decision = item.decision or {}
-    if isinstance(decision, dict) and decision.get("question"):
-        lines.append(f"⚖️ {decision['question']}")
-    return _clip("\n".join(lines))
-
-
-def _seed(item: MirrorItem) -> str:
-    lines = [f"**{item.title or item.task_id}**"]
-    if item.reason:
-        lines.append(item.reason)
-    decision = item.decision or {}
-    if isinstance(decision, dict) and decision.get("options"):
-        if decision.get("question"):
-            lines.append(f"⚖️ {decision['question']}")
-        lines.append("\n".join(f"{i + 1}. {opt}" for i, opt in enumerate(decision["options"])))
-        lines.append("_Pick an option above, or reply here in your own words._")
-    else:
-        lines.append("_Reply in this thread and it is filed as `ANSWER:` on the card._")
+    problem = surfaces.problem_text(item)
+    if problem:
+        lines.append(problem)
     return _clip("\n".join(lines))
 
 

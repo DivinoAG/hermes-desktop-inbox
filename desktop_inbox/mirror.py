@@ -19,7 +19,8 @@ The resolution matrix (spec § F6), one table so the code has no fourth branch:
     keep_resolved true                     -> edit to resolved, thread kept
 
 Actions arrive from a surface's callbacks through `handle_action()`, which is the only place that
-touches the card: `archive_card`, `answer_card`, or `open_thread`. Nothing here writes to a board.
+touches the card: `archive_card`, `answer_card`, `comment_card`, or `open_thread`. One press at a
+time per card. Nothing here writes to a board.
 """
 from __future__ import annotations
 
@@ -62,14 +63,22 @@ _COLUMNS = "surface, board, task_id, message_id, thread_id, state, title, projec
 
 
 class Mirror:
-    def __init__(self, db_path, *, cards, archive, answer, keep_resolved=None):
+    def __init__(self, db_path, *, cards, archive, answer, comment=None, keep_resolved=None):
         self.db_path = Path(db_path)
         self._cards = cards
         self._archive = archive
         self._answer = answer
+        if comment is None:
+            from . import core  # lazy: mirror stays importable without the backend module
+            comment = core.comment_card
+        self._comment = comment
         self._keep = keep_resolved or (lambda: False)
         self._surfaces: dict[str, ChatSurface] = {}
         self._lock = threading.Lock()  # the loop thread and a button press both sync
+        # One press at a time per card: `hermes kanban` takes 20-40 s, and a second press during
+        # that window used to sail past the "is it still live" check and answer twice.
+        self._busy: set[tuple[str, str, str]] = set()
+        self._busy_lock = threading.Lock()
         self._init_db()
 
     # ── store ────────────────────────────────────────────────────────────
@@ -229,8 +238,26 @@ class Mirror:
 
     def handle_action(self, surface_name: str, board: str, task_id: str, action: str,
                       who: str = "", text: str = "") -> dict:
-        """Apply one action a person took in chat. An unknown card is refused before any backend
-        call, so a stale button cannot archive something else."""
+        """Apply one action a person took in chat, one press at a time per card.
+
+        The key is `(surface, board, task_id)`, so a press on another card never waits on this
+        one; the flag is released in `finally`, so a backend exception cannot wedge the card.
+        """
+        key = (str(surface_name), str(board), str(task_id))
+        with self._busy_lock:
+            if key in self._busy:
+                return {"ok": False, "error": "that card is already working"}
+            self._busy.add(key)
+        try:
+            return self._dispatch(surface_name, board, task_id, action, who, text)
+        finally:
+            with self._busy_lock:
+                self._busy.discard(key)
+
+    def _dispatch(self, surface_name: str, board: str, task_id: str, action: str,
+                  who: str, text: str) -> dict:
+        """One action, already guarded. An unknown card is refused before any backend call, so a
+        stale button cannot archive something else."""
         card = self.card(board, task_id)
         if card is None:
             return {"ok": False, "error": "no such card (it was already resolved)"}
@@ -249,6 +276,13 @@ class Mirror:
                     if ref is not None:
                         self._set(ref, actor=str(who).strip()[:64])
                 return out
+            if verb == "comment":
+                # A thread reply is context: it lands on the card and changes nothing else. The
+                # card keeps waiting, the row keeps its state, so the post and thread stay open.
+                note = " ".join(str(text or "").split())
+                if not note:
+                    return {"ok": False, "error": "empty comment"}
+                return _outcome(self._comment(board, task_id, note, author=who))
             if verb == "open":
                 surface = self._surfaces.get(surface_name)
                 if surface is None:
@@ -284,5 +318,6 @@ def default(db_path=None) -> Mirror:
         cards=core.attention_cards,
         archive=core.archive_card,
         answer=core.answer_card,
+        comment=core.comment_card,
         keep_resolved=lambda: bool(settings.get("discord_keep_resolved", False)),
     )
