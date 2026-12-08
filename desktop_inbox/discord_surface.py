@@ -21,6 +21,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
+from datetime import datetime
 from typing import Any
 
 from . import surfaces
@@ -324,7 +326,9 @@ class DiscordSurface:
 
     async def _on_message(self, message) -> None:
         import discord
-        if getattr(getattr(message, "author", None), "bot", False):
+        # Anything this bot wrote — its post, the thread seed, its receipts, its error lines —
+        # is never a reply from a person: commenting it back would loop the channel into the card.
+        if message.author.bot:
             return
         channel = getattr(message, "channel", None)
         if not isinstance(channel, discord.Thread):
@@ -340,8 +344,15 @@ class DiscordSurface:
         # card keeps waiting, so asking a follow-up cannot consume the question.
         got = await asyncio.to_thread(self.mirror.handle_action, self.name, ref.board, ref.task_id,
                                       "comment", who, text)
-        if not got.get("ok"):
-            await channel.send(f"Could not add that comment: {got.get('error') or 'unknown error'}")
+        if got.get("ok"):
+            # The ✅ on the person's own message is the whole acknowledgement: no text, no
+            # ephemeral, nothing left in the channel once the comment is on the card.
+            try:
+                await message.add_reaction("✅")
+            except Exception:
+                log.warning("discord: could not acknowledge the reply on %s", ref.task_id)
+            return
+        await _say(channel, f"Could not add that to the card: {got.get('error') or 'unknown error'}")
 
     def request_sync(self) -> None:
         """Apply the visible consequence immediately (a press should not wait up to a minute)."""
@@ -407,7 +418,11 @@ def _build_views(discord, surface: DiscordSurface):
 
 
 def _render(item: MirrorItem, resolved: bool = False, actor: str = "") -> str:
-    """The post the thread hangs from: title, project · status, the problem — and nothing twice.
+    """The post the thread hangs from: title, meta line, the problem — and nothing twice.
+
+    The meta line is read by a person, not by the board: board only when it is not `default`
+    (the same rule the pane's rows follow), project first, then the status in plain words with
+    how long it has been there — `Alacrine · waiting 3 h`. So the mutable part sits on the right.
 
     The question and its options live in the thread seed, so they are not echoed here; the raw
     `Decision:` block never leaves the card.
@@ -415,17 +430,54 @@ def _render(item: MirrorItem, resolved: bool = False, actor: str = "") -> str:
     title = item.title or item.task_id
     if resolved:
         head = f"✓ answered by {actor}" if actor else "✓ resolved"
-        if item.project:
-            head += f" · {item.project}"
-        return _clip(f"~~{title}~~\n{head} · `{item.board}`")
+        return _clip(f"~~{title}~~\n" + " · ".join([head, *_meta_parts(item, status=False)]))
     lines = [f"**{title}**"]
-    meta = " · ".join(part for part in (f"`{item.board}`", item.project, item.status) if part)
+    meta = " · ".join(_meta_parts(item))
     if meta:
         lines.append(meta)
     problem = surfaces.problem_text(item)
     if problem:
         lines.append(problem)
     return _clip("\n".join(lines))
+
+
+# `blocked` and `triage` are the board's words; the channel says what they mean to a reader.
+STATUS_WORDS = {"blocked": "waiting", "triage": "needs sorting"}
+
+
+def _meta_parts(item: MirrorItem, status: bool = True) -> list[str]:
+    """The meta line's parts, in reading order: board (if not `default`), project, status + age."""
+    parts = []
+    if item.board and item.board != "default":
+        parts.append(item.board)
+    if item.project:
+        parts.append(item.project)
+    if status and item.status:
+        parts.append(_status_phrase(item))
+    return parts
+
+
+def _status_phrase(item: MirrorItem) -> str:
+    word = STATUS_WORDS.get(item.status, str(item.status).replace("_", " "))
+    age = _age(item.since)
+    return f"{word} {age}" if age else word
+
+
+def _age(since) -> str:
+    """How long the card has been in this state: `3 h`, `12 m`, `2 d` — the pane's units, spaced."""
+    stamp = surfaces.epoch_seconds(since)
+    if stamp is None:
+        return ""
+    seconds = max(0.0, time.time() - stamp)
+    if seconds < 60:
+        return "now"
+    if seconds < 3600:
+        return f"{round(seconds / 60)} m"
+    if seconds < 86400:
+        return f"{round(seconds / 3600)} h"
+    if seconds < 6 * 86400:
+        return f"{round(seconds / 86400)} d"
+    return datetime.fromtimestamp(stamp).strftime("%b %d").replace(" 0", " ")
 
 
 def _thread_name(item: MirrorItem) -> str:
@@ -449,3 +501,12 @@ async def _reply_error(interaction, text: str) -> None:
         await interaction.followup.send(text, ephemeral=True)
     except Exception:
         log.warning("discord: could not report %r to the person who pressed", text)
+
+
+async def _say(channel, text: str) -> None:
+    """One short line in the thread. Best effort: a failed error line must not kill the listener."""
+    import discord
+    try:
+        await channel.send(content=text, allowed_mentions=discord.AllowedMentions.none())
+    except Exception:
+        log.warning("discord: could not say %r in %s", text, getattr(channel, "id", "?"))

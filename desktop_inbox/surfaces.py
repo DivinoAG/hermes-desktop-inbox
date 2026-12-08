@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Protocol, runtime_checkable
 
 # Fired once at plugin start (after the plugin host has finished discovering plugins), so another
@@ -33,6 +34,25 @@ from typing import Protocol, runtime_checkable
 #     def add_telegram(register=None, surfaces=None, **_):
 #         register(TelegramSurface(...))
 HOOK = "desktop_inbox_register_surfaces"
+
+
+def epoch_seconds(value) -> float | None:
+    """Epoch seconds from a number or an ISO string (cron writes those); None when unusable."""
+    if isinstance(value, (int, float)):
+        return float(value) or None
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        try:
+            return float(text) or None
+        except ValueError:
+            return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return stamp.timestamp()
 
 
 @dataclass(frozen=True)
@@ -48,6 +68,7 @@ class MirrorItem:
     chat_id: str | None = None
     decision: dict | None = None  # {"question": str, "options": [str, ...]} or None
     body: str = ""                # the card body; its first paragraph is the thread's "problem"
+    since: float | None = None    # when the card entered this state (epoch seconds), for the age
 
     @classmethod
     def from_card(cls, card: dict) -> "MirrorItem":
@@ -62,6 +83,7 @@ class MirrorItem:
             chat_id=card.get("chat_id"),
             decision=card.get("decision") if isinstance(card.get("decision"), dict) else None,
             body=str(card.get("body") or ""),
+            since=epoch_seconds(card.get("since")),
         )
 
     @property
