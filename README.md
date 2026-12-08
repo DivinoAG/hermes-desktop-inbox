@@ -170,7 +170,7 @@ plugins:
 | `group_by_project` | bool | `true` | Group the cards that need you under a header per project. |
 | `inbox_dir` | str | `""` | Folder that groups the items as a Desktop project. Empty means `HERMES_HOME/inbox`. |
 | `discord_channel` | str | `""` | Channel name or id that mirrors the cards that need you. Empty means the mirror is off. |
-| `discord_keep_resolved` | bool | `false` | Keep a resolved card as a struck-through post instead of deleting it. |
+| `discord_keep_resolved` | bool | `false` | Keep a resolved card or prompt notice as a struck-through post instead of deleting it. |
 | `webhook_enabled` | bool | `false` | Start the webhook listener on 127.0.0.1. |
 | `webhook_port` | int | `8788` | Port of the webhook listener. |
 | `github_login` | str | `""` | Whose review requests become items. Empty asks `gh api user` once. |
@@ -231,24 +231,46 @@ payloads are kept in `<inbox folder>/webhook-log/`.
 
 Optional, off by default: with `discord_channel` set (a channel name or id), every card that needs
 you is posted once into that channel with **Archive** and **Open** buttons, using the Discord bot
-Hermes already runs — no second bot, no token. **Open** starts a thread on the post; a card with a
-`Decision:` block shows one button per option there, and a plain reply in the thread is filed as
-`ANSWER:` on the card under your Discord name. When the card leaves the pane (archived, answered,
-unblocked) its post goes away.
+Hermes already runs — no second bot, no token. **Open** starts a thread on the post, and the thread
+holds the card's question and, for a `Decision:` block, one button per option.
+
+Either one settles the card. Pressing an option answers it, and so does replying in the thread in
+your own words: both file `ANSWER:` on the card under your Discord name, which takes the card out of
+`blocked`, and leave a `✓` line in the thread with what you chose. A reply is an answer, not a
+comment — the work waiting on the card reads comments only once it is unblocked, so a reply that
+was filed as a comment would be a dead end.
+
+Resolving a card archives and locks its thread, and never deletes it. The post goes away, the
+thread leaves the channel list but stays readable by anyone with a link to it, and being locked it
+cannot collect replies after the decision is made. Deleting the thread is not an option: a reader
+who follows a link into a deleted thread lands back in the channel, mid-sentence, with nothing.
 
 The bot needs three permissions in that channel:
 
 | Permission | Why |
 |---|---|
-| `Send Messages` | post the card |
+| `Send Messages` | post the card and the prompt notice |
 | `Create Public Threads` | the **Open** thread |
 | `Manage Messages` | delete the post when the card is resolved |
 
 Without `Manage Messages` deletion is refused and the post is edited to a struck-through line with
 its buttons removed instead. `discord_keep_resolved: true` keeps that resolved line on purpose, as a
-log of what you were asked and how you answered. The mapping between cards and messages lives in
-`HERMES_HOME/inbox-mirror.db`; the pane stays the source of truth and the channel is a window onto
-it.
+log of what you were asked and how you answered.
+
+### Prompt notices
+
+A chat prompt — a clarify question, an approval, a sudo or secret request, the vault — opens in the
+Hermes desktop and is answered there. With `discord_channel` set, the channel also gets a short
+notice for it: what Hermes is waiting for, the question, its options, and the line *answer in the
+Hermes desktop*. The notice is withdrawn when you answer, and `discord_keep_resolved: true` keeps it
+as a settled line instead.
+
+This channel is a notice, not a reply box. A prompt notice carries no buttons and a reply to it is
+not read: answering a prompt from Discord is not supported. Cards settle from a reply (above);
+prompts do not.
+
+The mapping between cards, notices and messages lives in `HERMES_HOME/inbox-mirror.db`; the pane
+stays the source of truth and the channel is a window onto it.
 
 ## What the plugin reads, writes and runs
 

@@ -1,5 +1,5 @@
 name: desktop-inbox
-version: "1.1.1"
+version: "1.2.0"
 manifest_version: 2
 description: >
   An Inbox pane for Hermes Desktop. Cron jobs, scripts and webhooks file items (Read, Answer,
