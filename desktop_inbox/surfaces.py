@@ -13,6 +13,11 @@ A surface is anything with:
   ``delete(ref) -> bool``                     remove a post; ``False`` = the platform refused
   ``open_thread(ref, item) -> str | None``    a thread on that post, if the card is a decision
 
+An open chat prompt is not a card: it gets a **notice** (spec § F7), with no buttons and no thread,
+because a plugin cannot answer a gateway prompt. A surface that posts notices also provides
+``post_notice(text) -> id``, and edits/removes one through the same ``update(ref, text)`` /
+``delete(ref)`` — the ref is a ``PromptRef`` and the text is the rendered notice.
+
 Actions (archive / open / answer / comment) are *not* part of the surface contract: they arrive
 from the platform's own callbacks, which call ``Mirror.handle_action(...)``. The surface only
 renders and stores; the mirror owns what an action means. ``render_seed(item)`` is the thread's
@@ -89,6 +94,17 @@ class MirrorItem:
     @property
     def key(self) -> tuple[str, str]:
         return (self.board, self.task_id)
+
+
+@dataclass
+class PromptRef:
+    """A posted prompt notice: which message carries which open prompt on which surface (F7)."""
+
+    surface: str
+    session_id: str
+    prompt_id: str
+    message_id: str
+    state: str = "posted"  # posted | settled
 
 
 @dataclass
@@ -197,6 +213,46 @@ def render_seed(item: MirrorItem) -> str:
     else:
         blocks.append(SEED_INSTRUCTION_NO_OPTIONS)
     return "\n\n".join(blocks) or str(item.title or item.task_id)
+
+
+# ── the prompt notice (F7) ──────────────────────────────────────────────
+# A prompt is a notice, not a decision row: the answer happens in the desktop app, and a plugin
+# has no sanctioned way to deliver it (spikes t_8d886182 / t_8d886182b). The copy says so.
+
+PROMPT_ANSWER_LINE = "Answer in the Hermes desktop. This channel is a notice, not a reply box."
+
+
+def render_prompt(event) -> str:
+    """The notice for one open prompt: what is asked, its choices, and where to answer it.
+
+    ``event`` is the ping's own dict — ``kind``, ``question``, ``choices`` (+ the ids it is keyed
+    on). The question appears once, bolded, and the closing line always says the answer is not in
+    this channel. A free-text clarify has no choices, and then the list is left out entirely.
+    """
+    event = event if isinstance(event, dict) else {}
+    kind = " ".join(str(event.get("kind") or "").split()) or "prompt"
+    question = " ".join(str(event.get("question") or "").split())
+    choices = [" ".join(str(choice).split()) for choice in (event.get("choices") or [])
+               if str(choice).strip()]
+    blocks = [f"Hermes is waiting for a decision — {kind}"]
+    if question:
+        blocks.append(f"**{question}**")
+    if choices:
+        blocks.append("\n".join(f"{index + 1}. {choice}" for index, choice in enumerate(choices)))
+    blocks.append(PROMPT_ANSWER_LINE)
+    return "\n\n".join(blocks)
+
+
+def render_prompt_settled(event) -> str:
+    """The notice after its prompt settled, for `<surface>_keep_resolved` owners.
+
+    The question is not repeated: it lived on the post, not in the mapping table, and a settled
+    line that guesses at it would be worse than one that says the answer is already given.
+    """
+    event = event if isinstance(event, dict) else {}
+    kind = " ".join(str(event.get("kind") or "").split())
+    head = f"Hermes is no longer waiting — {kind}" if kind else "Hermes is no longer waiting"
+    return f"{head}\n\nSettled: the answer was given in the Hermes desktop."
 
 
 def register_surface(surface: ChatSurface) -> ChatSurface:

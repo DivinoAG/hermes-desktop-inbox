@@ -27,12 +27,15 @@ time per card. Nothing here writes to a board.
 """
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 import time
 from pathlib import Path
 
-from .surfaces import ChatSurface, MirrorItem, MirrorRef
+from .surfaces import ChatSurface, MirrorItem, MirrorRef, PromptRef, render_prompt, render_prompt_settled
+
+log = logging.getLogger(__name__)
 
 # A row in one of these states already had its resolution applied; the card may come back
 # (unblocked and blocked again) and that is a new post, not a resurrection of this one.
@@ -311,6 +314,158 @@ def _outcome(value) -> dict:
             out["error"] = str(value["error"])
         return out
     return {"ok": bool(value)}
+
+
+# ── F7: an open prompt becomes a notice ──────────────────────────────────
+# A prompt that opens in a desktop chat (clarify / approval / sudo / secret / vault.*) is a question
+# the person answers in the app. A plugin cannot answer it — no `respond`, no actor, no authority
+# (spikes t_8d886182 / t_8d886182b) — so this stores a notice per `(surface, session, prompt)` and
+# withdraws it when the prompt settles. It never touches the prompt itself.
+
+PROMPT_SCHEMA = """
+CREATE TABLE IF NOT EXISTS prompt (
+    surface    TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    prompt_id  TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    state      TEXT NOT NULL DEFAULT 'posted',
+    posted_at  REAL NOT NULL,
+    PRIMARY KEY (surface, session_id, prompt_id)
+)
+"""
+
+
+class PromptPing:
+    """Post one notice per open prompt, withdraw it on settle. Same db file as the card mirror.
+
+    `opened()` is idempotent by key — `on_session_prompt` can be redelivered, and a second post
+    for the same prompt is noise. `settled()` with no notice is ignored: a settle that arrives
+    before its open means the prompt was answered in the second before the notice went up, and
+    inventing a post there would leave it stranded in the channel forever.
+
+    `keep_resolved()` is read per call, like the card matrix: false deletes the notice, true (or a
+    platform that refuses deletion) edits it to a settled line.
+    """
+
+    def __init__(self, db_path, *, keep_resolved=None):
+        self.db_path = Path(db_path)
+        self._keep = keep_resolved or (lambda: False)
+        self._lock = threading.Lock()  # two prompts can open at once; one insert per key
+        self._init_db()
+
+    # ── store ────────────────────────────────────────────────────────────
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.execute(PROMPT_SCHEMA)
+
+    def _row(self, surface_name: str, session_id: str, prompt_id: str) -> PromptRef | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT surface, session_id, prompt_id, message_id, state FROM prompt"
+                " WHERE surface = ? AND session_id = ? AND prompt_id = ?",
+                (surface_name, session_id, prompt_id)).fetchone()
+        return PromptRef(**dict(row)) if row else None
+
+    def _insert(self, surface_name: str, session_id: str, prompt_id: str, message_id) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO prompt"
+                " (surface, session_id, prompt_id, message_id, state, posted_at)"
+                " VALUES (?, ?, ?, ?, 'posted', ?)",
+                (surface_name, session_id, prompt_id, str(message_id), time.time()))
+
+    def _set(self, ref: PromptRef, state: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE prompt SET state = ? WHERE surface = ? AND session_id = ? AND prompt_id = ?",
+                (state, ref.surface, ref.session_id, ref.prompt_id))
+
+    def _drop(self, ref: PromptRef) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM prompt WHERE surface = ? AND session_id = ? AND prompt_id = ?",
+                         (ref.surface, ref.session_id, ref.prompt_id))
+
+    # ── the two events ───────────────────────────────────────────────────
+
+    def opened(self, surfaces_, event) -> dict:
+        """`on_session_prompt`: one notice per prompt, per surface. Never raises for a surface."""
+        result = {"posted": 0, "errors": 0}
+        session_id, prompt_id = _prompt_key(event)
+        if not session_id or not prompt_id:
+            return result
+        text = render_prompt(event)
+        with self._lock:
+            for surface in _notice_surfaces(surfaces_):
+                try:
+                    if self._row(surface.name, session_id, prompt_id) is not None:
+                        continue  # redelivered open, or a settle that kept the line: already posted
+                    message_id = surface.post_notice(text)
+                    if message_id is None or message_id == "":
+                        raise RuntimeError(f"{surface.name}: post_notice() returned no message id")
+                    self._insert(surface.name, session_id, prompt_id, message_id)
+                    result["posted"] += 1
+                except Exception:
+                    log.warning("%s: could not post the notice for prompt %s", surface.name,
+                                prompt_id, exc_info=True)
+                    result["errors"] += 1
+        return result
+
+    def settled(self, surfaces_, event) -> dict:
+        """`on_session_prompt_settled`: delete the notice, or edit it when the owner keeps it."""
+        result = {"deleted": 0, "edited": 0, "errors": 0}
+        session_id, prompt_id = _prompt_key(event)
+        if not session_id or not prompt_id:
+            return result
+        keep = bool(self._keep())
+        text = render_prompt_settled(event)
+        with self._lock:
+            for surface in _notice_surfaces(surfaces_):
+                try:
+                    ref = self._row(surface.name, session_id, prompt_id)
+                    if ref is None:
+                        continue  # a settle without an open: nothing to withdraw
+                    if not keep and surface.delete(ref):
+                        self._drop(ref)
+                        result["deleted"] += 1
+                        continue
+                    # keep_resolved, or a platform that cannot delete: the notice stays as a log.
+                    surface.update(ref, text)
+                    self._set(ref, state="settled")
+                    result["edited"] += 1
+                except Exception:
+                    log.warning("%s: could not settle the notice for prompt %s", surface.name,
+                                prompt_id, exc_info=True)
+                    result["errors"] += 1
+        return result
+
+
+def _prompt_key(event) -> tuple[str, str]:
+    """`(session_id, prompt_id)` — the pair that makes two prompts in one session two notices."""
+    event = event if isinstance(event, dict) else {}
+    return (str(event.get("session_id") or "").strip(), str(event.get("prompt_id") or "").strip())
+
+
+def _notice_surfaces(surfaces_) -> list:
+    """The surfaces that can hold a notice: a name, and `post_notice()`."""
+    return [s for s in (surfaces_ or ())
+            if s and str(getattr(s, "name", "") or "").strip()
+            and callable(getattr(s, "post_notice", None))]
+
+
+def default_prompt_ping() -> PromptPing:
+    """The production ping: the card mirror's db file, the manifest's `discord_keep_resolved`."""
+    from . import settings
+    return PromptPing(
+        settings.hermes_home() / "inbox-mirror.db",
+        keep_resolved=lambda: bool(settings.get("discord_keep_resolved", False)),
+    )
 
 
 def default(db_path=None) -> Mirror:

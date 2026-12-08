@@ -94,10 +94,18 @@ class DiscordSurface:
 
     # ── ChatSurface ──────────────────────────────────────────────────────
 
+    def post_notice(self, text: str) -> str:
+        """F7: one prompt notice — plain text, no view, no thread, nothing pressable."""
+        return self._call(self._post_notice(text))
+
     def post(self, item: MirrorItem) -> str:
         return self._call(self._post(item))
 
     def update(self, ref: MirrorRef, item: MirrorItem, resolved: bool = False) -> None:
+        # A prompt notice edits with the settled line; a card edits with its re-rendered post.
+        if isinstance(item, str):
+            self._call(self._edit_notice(ref, item))
+            return
         self._call(self._update(ref, item, resolved))
 
     def delete(self, ref: MirrorRef) -> bool:
@@ -105,6 +113,24 @@ class DiscordSurface:
 
     def open_thread(self, ref: MirrorRef, item: MirrorItem) -> str | None:
         return self._call(self._open_thread(ref, item))
+
+    async def _post_notice(self, text: str) -> str:
+        import discord
+        channel = await self._ready_channel()
+        message = await channel.send(content=_clip(text),
+                                     allowed_mentions=discord.AllowedMentions.none())
+        log.info("discord: posted a prompt notice message=%s", message.id)
+        return str(message.id)
+
+    async def _edit_notice(self, ref, text: str) -> None:
+        import discord
+        channel = await self._ready_channel()
+        message = channel.get_partial_message(int(ref.message_id))
+        try:
+            await message.edit(content=_clip(text), view=None,
+                               allowed_mentions=discord.AllowedMentions.none())
+        except discord.NotFound:
+            return  # already gone
 
     async def _post(self, item: MirrorItem) -> str:
         import discord
@@ -151,8 +177,11 @@ class DiscordSurface:
         return True
 
     async def _thread(self, ref: MirrorRef) -> Any:
-        """The thread channel behind a row, from the cache or a fetch. None when it has none."""
-        if not ref.thread_id:
+        """The thread channel behind a row, from the cache or a fetch. None when it has none.
+
+        A prompt notice (`PromptRef`) has no thread at all, so it is asked with `getattr`.
+        """
+        if not getattr(ref, "thread_id", None):
             return None
         try:
             thread_id = int(ref.thread_id)

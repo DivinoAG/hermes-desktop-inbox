@@ -1,12 +1,16 @@
-"""Wire the chat mirror into the plugin (spec § F6).
+"""Wire the chat mirror into the plugin (spec § F6) and the prompt notice (§ F7).
 
 `register(ctx)` calls `start_mirror(ctx)`, and that is the whole switch:
 
-* `discord_channel` empty (the default) — nothing happens here at all: no handler, no thread,
-  nothing in any channel;
+* `discord_channel` empty (the default) — nothing happens here at all: no handler, no hooks, no
+  thread, nothing in any channel;
 * `discord_channel` set — `ctx.register_platform_handler("discord", factory)` so the gateway hands
   this plugin the live discord.py bot at connect, plus a 60 s daemon thread that reconciles the
-  attention cards into the channel.
+  attention cards into the channel, plus the two prompt hooks.
+
+F7 is a **notice**, never an answer: `on_session_prompt` posts what is being asked and says the
+answer happens in the desktop; `on_session_prompt_settled` withdraws it. A plugin has no sanctioned
+way to answer a gateway prompt (spikes t_8d886182 / t_8d886182b), so nothing here tries to.
 
 Why a daemon thread and not an idle task: idle tasks have a 1 h minimum interval and only run when
 the host is idle (`hermes_cli/plugins_idle_tasks.py:1-12`), and a blocked card should reach the
@@ -28,6 +32,10 @@ MIRROR_INTERVAL = 60  # seconds between reconciliations
 _mirror_instance = None
 _mirror_lock = threading.Lock()
 _mirror_thread: threading.Thread | None = None
+
+_ping_instance = None
+_ping_lock = threading.Lock()
+_prompt_hooks_registered = False
 
 
 def get_mirror():
@@ -66,6 +74,69 @@ def discord_factory(bot, adapter=None):
         log.exception("desktop-inbox: could not attach the Discord surface")
 
 
+def get_prompt_ping():
+    """The one PromptPing of this process, built on first use (F7's notice store)."""
+    global _ping_instance
+    with _ping_lock:
+        if _ping_instance is None:
+            from .mirror import default_prompt_ping as build_ping
+            _ping_instance = build_ping()
+        return _ping_instance
+
+
+def notice_surfaces() -> list:
+    """The registered surfaces that can hold a prompt notice (they provide `post_notice`)."""
+    from . import surfaces
+    return [s for s in surfaces.registered() if callable(getattr(s, "post_notice", None))]
+
+
+def prompt_opened(*, session_id="", kind="", prompt_id="", params=None, **_):
+    """`on_session_prompt`: post the notice for an open prompt. It reads; it never answers.
+
+    Every field is used as the hook delivered it — the spike (t_8d886182) proved `params` arrives
+    with the question and the choices intact, because the redactor only rewrites credential-shaped
+    strings. The notice only says what is being asked and that the answer is elsewhere.
+    """
+    try:
+        params = params if isinstance(params, dict) else {}
+        # An `approval` prompt carries no `question`: the description (or the command) is what the
+        # person has to see to know what is being asked. `vault.*` and `secret` carry their own.
+        question = params.get("question") or params.get("description") or params.get("command") or ""
+        get_prompt_ping().opened(notice_surfaces(), {
+            "session_id": session_id, "prompt_id": prompt_id, "kind": kind,
+            "question": question, "choices": params.get("choices")})
+    except Exception:
+        log.exception("desktop-inbox: could not post the prompt notice")
+
+
+def prompt_settled(*, session_id="", kind="", prompt_id="", reason="", **_):
+    """`on_session_prompt_settled`: withdraw the notice — deleted, or edited to a settled line."""
+    try:
+        get_prompt_ping().settled(notice_surfaces(), {
+            "session_id": session_id, "prompt_id": prompt_id, "kind": kind, "reason": reason})
+    except Exception:
+        log.exception("desktop-inbox: could not withdraw the prompt notice")
+
+
+def register_prompt_hooks(ctx) -> bool:
+    """`on_session_prompt` / `on_session_prompt_settled`, once per process. Never raises."""
+    global _prompt_hooks_registered
+    if _prompt_hooks_registered:
+        return True
+    registered = 0
+    for hook, callback in (("on_session_prompt", prompt_opened),
+                           ("on_session_prompt_settled", prompt_settled)):
+        try:
+            ctx.register_hook(hook, callback)
+            registered += 1
+        except Exception:
+            log.exception("desktop-inbox: could not register %s", hook)
+    _prompt_hooks_registered = True  # one attempt per process: a reload must not double them
+    if registered:
+        log.info("desktop-inbox: prompt notices are on (%s registered)", registered)
+    return bool(registered)
+
+
 def loop() -> None:
     """Reconcile every registered surface, once a minute, forever."""
     from . import surfaces
@@ -84,14 +155,20 @@ def loop() -> None:
 
 
 def start_mirror(ctx) -> bool:
-    """Register the Discord handler and start the thread, unless the mirror is off. Never raises."""
+    """Register the Discord handler, the prompt hooks and the thread, unless the mirror is off.
+
+    Never raises. `discord_channel` empty means nothing is registered at all — no handler, no
+    hooks, no thread — so a user who never named a channel gets no Discord behaviour from F6 or F7.
+    """
     global _mirror_thread
     try:
         from . import settings
         channel = str(settings.get("discord_channel", "") or "").strip()
         if not channel:
-            return False  # off: no handler, no thread, nothing in the channel
+            return False  # off: no handler, no hooks, no thread, nothing in the channel
         ctx.register_platform_handler("discord", discord_factory)
+        # F7: prompts are event-driven — the hook fires when one opens, nothing polls.
+        register_prompt_hooks(ctx)
         if _mirror_thread is not None and _mirror_thread.is_alive():
             return True  # a second register() (reload) must not double the loop
         _mirror_thread = threading.Thread(target=loop, name="desktop-inbox-mirror", daemon=True)
