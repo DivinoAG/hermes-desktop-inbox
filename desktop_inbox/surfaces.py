@@ -166,8 +166,6 @@ def render_seed(item: MirrorItem) -> str:
     question = " ".join(str(decision.get("question") or "").split())
     options = [" ".join(str(o).split()) for o in (decision.get("options") or []) if str(o).strip()]
     blocks = []
-    if item.project:
-        blocks.append(str(item.project))
     if question:
         blocks.append(question)
     problem = problem_text(item)
