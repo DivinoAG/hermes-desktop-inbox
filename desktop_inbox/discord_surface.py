@@ -117,6 +117,10 @@ class DiscordSurface:
         import discord
         channel = await self._ready_channel()
         message = channel.get_partial_message(int(ref.message_id))
+        if resolved:
+            # Same ordering as `_delete`: the thread is archived and locked before the post is
+            # touched, so the record survives whatever happens to the message.
+            await self._close_thread(ref)
         try:
             # view=None removes the buttons: a resolved post must not stay clickable.
             await message.edit(content=_render(item, resolved=resolved,
@@ -124,17 +128,15 @@ class DiscordSurface:
                                view=None, allowed_mentions=discord.AllowedMentions.none())
         except discord.NotFound:
             return  # already gone
-        if resolved:
-            await self._close_thread(ref)
 
     async def _delete(self, ref: MirrorRef) -> bool:
         import discord
         channel = await self._ready_channel()
-        # Deleting the post alone leaves the thread alive with an "original message was deleted"
-        # placeholder (observed live), so the thread goes first. If it cannot go, the whole
-        # resolution falls back to the edit path: a struck-through log beats an orphan thread.
-        if not await self._delete_thread(ref):
-            return False
+        # The thread goes first — archived and locked, never deleted — because deleting only the
+        # post left the thread alive as an orphan with an "original message was deleted"
+        # placeholder (observed live). The archive is log-and-continue: an unarchivable thread
+        # must not leave the post behind, which is the opposite of Inbox Zero.
+        await self._close_thread(ref)
         message = channel.get_partial_message(int(ref.message_id))
         try:
             await message.delete()
@@ -158,32 +160,22 @@ class DiscordSurface:
         found = getter(thread_id) if callable(getter) else None
         return found or await self._fetch_quietly(thread_id)
 
-    async def _delete_thread(self, ref: MirrorRef) -> bool:
-        """Delete the thread explicitly. False = it is still there (no Manage Threads)."""
-        import discord
-        thread = await self._thread(ref)
-        if thread is None:
-            return True
-        try:
-            await thread.delete()
-            return True
-        except discord.NotFound:
-            return True
-        except Exception:
-            log.warning("discord: could not delete thread %s (no Manage Threads?); archiving it",
-                        ref.thread_id)
-            await self._close_thread(ref)
-            return False
-
     async def _close_thread(self, ref: MirrorRef) -> None:
-        """Keep the thread (the owner wants the log) but make it read-only."""
+        """Archive and lock the thread. Never deleted: the owner keeps the log, and anyone who
+        follows a link can still read it. A locked thread cannot collect replies after settle,
+        so a stray message cannot reopen a closed decision.
+
+        Best effort by design: a failure is logged and the caller carries on (the post still
+        goes, so the inbox stays clear).
+        """
         thread = await self._thread(ref)
         if thread is None:
             return
         try:
             await thread.edit(archived=True, locked=True)
         except Exception:
-            log.exception("discord: could not archive thread %s", ref.thread_id)
+            log.warning("discord: could not archive thread %s (no Manage Threads?)",
+                        ref.thread_id)
 
     async def _open_thread(self, ref: MirrorRef, item: MirrorItem) -> str | None:
         import discord

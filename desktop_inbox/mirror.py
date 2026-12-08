@@ -12,11 +12,14 @@ comes back into attention gets a **new** post — the old row is retired first �
 sits behind a struck-through "resolved" line. The pane stays the source of truth; this is a window
 onto it.
 
-The resolution matrix (spec § F6), one table so the code has no fourth branch:
+The resolution matrix (spec § F6, revised 2026-12-07), one table so the code has no fourth branch:
 
-    keep_resolved false + delete works     -> delete the post
-    keep_resolved false + delete refused   -> edit to resolved
-    keep_resolved true                     -> edit to resolved, thread kept
+    keep_resolved false + delete works     -> delete the post; thread archived + locked
+    keep_resolved false + delete refused   -> edit to resolved; thread archived + locked
+    keep_resolved true                     -> edit to resolved; thread archived + locked
+
+The thread is never deleted — archiving and locking it keeps the log readable and stops a stray
+reply from reopening a settled decision.
 
 Actions arrive from a surface's callbacks through `handle_action()`, which is the only place that
 touches the card: `archive_card`, `answer_card`, `comment_card`, or `open_thread`. One press at a
