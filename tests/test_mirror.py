@@ -216,7 +216,7 @@ class ReplyAndConcurrencyTests(unittest.TestCase):
         self.assertEqual(text.count("does it work?"), 1)
         self.assertEqual(text.count("Yes, ship it"), 1)
         self.assertIn("1. Yes, ship it", text)
-        self.assertIn("Alacrine", text)
+        self.assertNotIn("Alacrine", text)      # the project belongs on the post, not repeated in the thread
         self.assertNotIn("Decision:", text)
 
 
