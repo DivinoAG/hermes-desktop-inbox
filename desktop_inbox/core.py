@@ -163,6 +163,8 @@ def list_items(include_done: bool = False, done_days: int | None = None) -> list
             "wake_at": wake_at,
             "source": brief.get("source", ""),
             "ask": brief.get("ask", ""),
+            "latest": brief.get("latest", ""),
+            "replies": brief.get("replies", 0),
         })
     return out
 
@@ -186,6 +188,18 @@ def parse_brief(text: str) -> dict:
     return {"source": src.group(1) if src else "", "ask": (trimmed if len(trimmed) >= 12 else ask)[:280]}
 
 
+_HEADER_RE = re.compile(r"^\s*_📥 From `[^`]+`[^\n]*_\s*\n")
+LATEST_MAX = 4000
+
+
+def latest_text(text: str) -> str:
+    """Hermes's latest message for the reading pane: without the filing header line and the
+    closing ask block (the page shows the ask on its own), capped at LATEST_MAX characters."""
+    text = _HEADER_RE.sub("", str(text or ""), count=1)
+    text = _ASK_RE.sub("", text).strip()
+    return text if len(text) <= LATEST_MAX else text[:LATEST_MAX].rstrip() + " …"
+
+
 def _briefs(ids: list[str]) -> dict[str, dict]:
     if not ids:
         return {}
@@ -196,6 +210,10 @@ def _briefs(ids: list[str]) -> dict[str, dict]:
     replies = (f"SELECT session_id, COUNT(*) AS n FROM messages WHERE session_id IN ({marks}) "
                "AND role = 'user' AND active = 1 AND COALESCE(display_kind, '') <> 'hidden' "
                "GROUP BY session_id")
+    # The page's reading pane shows Hermes's latest words in the chat (not the whole transcript).
+    latest = (f"SELECT m.session_id, m.content FROM messages m WHERE m.id IN ("
+              f"SELECT MAX(id) FROM messages WHERE session_id IN ({marks}) "
+              "AND role = 'assistant' AND active = 1 AND COALESCE(content, '') <> '' GROUP BY session_id)")
     out: dict[str, dict] = {}
     try:
         with _ro_conn() as conn:
@@ -203,6 +221,8 @@ def _briefs(ids: list[str]) -> dict[str, dict]:
                 out[row["session_id"]] = parse_brief(row["content"])
             for row in conn.execute(replies, ids):
                 out.setdefault(row["session_id"], {})["replies"] = row["n"]
+            for row in conn.execute(latest, ids):
+                out.setdefault(row["session_id"], {})["latest"] = latest_text(row["content"])
     except Exception:
         return {}
     return out
