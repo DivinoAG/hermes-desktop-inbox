@@ -217,6 +217,7 @@ class DiscordSurface:
                 return str(existing.id)  # pressing Open twice reuses the thread
         message = channel.get_partial_message(int(ref.message_id))
         thread = await message.create_thread(name=_thread_name(item), auto_archive_duration=1440)
+        await self._drop_thread_notice(channel, thread)
         try:
             await thread.send(content=surfaces.render_seed(item), view=self._options_view(item),
                               allowed_mentions=discord.AllowedMentions.none())
@@ -224,6 +225,28 @@ class DiscordSurface:
             log.exception("discord: could not seed thread %s", thread.id)
         log.info("discord: opened thread %s for %s/%s", thread.id, item.board, item.task_id)
         return str(thread.id)
+
+    async def _drop_thread_notice(self, channel, thread) -> None:
+        """Delete the `thread_created` system message Discord posts next to a new thread.
+
+        That notice used to disappear with the thread, because settle deleted the thread.
+        Settle now archives and locks instead (F6b), so nothing removes it any more and it
+        stayed in the channel as `… started a thread: …` after the post was gone. Removing it
+        at creation is the fix; best effort, because a missing Manage Messages must never fail
+        an Open — the owner would still be left with a hung button.
+        """
+        import discord
+        try:
+            async for note in channel.history(limit=10):
+                if note.type is not discord.MessageType.thread_created:
+                    continue
+                if getattr(note.thread, "id", None) != thread.id:
+                    continue  # someone else's thread notice, including a concurrent Open
+                await note.delete()
+                return
+        except Exception:
+            log.warning("discord: could not delete the thread-created notice for thread %s "
+                        "(no Manage Messages?) — leaving it in the channel", thread.id)
 
     async def _fetch_quietly(self, channel_id: int):
         fetch = getattr(self.bot, "fetch_channel", None)
@@ -513,8 +536,9 @@ def _age(since) -> str:
 
 
 def _thread_name(item: MirrorItem) -> str:
+    # No prefix: Discord's own notice already says "started a thread", so `Thread: ` only stuttered.
     base = f"{item.project}: {item.title}" if item.project else item.title
-    return ("Thread: " + (base or item.task_id))[:100]
+    return (base or item.task_id)[:100]
 
 
 def _clip(text: str) -> str:
