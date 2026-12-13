@@ -18,6 +18,11 @@ phone while it still matters. This is the same daemon-thread shape as `webhook.e
 
 The mapping between cards and messages is sqlite (`mirror.py`), because the pane backend runs in the
 dashboard process and `register()` in the gateway: they share files, not memory.
+
+The Discord half is feature-detected, not version-gated: `register_platform_handler` and the
+`on_session_prompt*` hooks are probed on the `ctx` we are handed. A Hermes without them logs one
+INFO line, loses the mirror and the notices, and keeps the pane, cards, answers and page — none of
+which touch Discord.
 """
 from __future__ import annotations
 
@@ -36,6 +41,7 @@ _mirror_thread: threading.Thread | None = None
 _ping_instance = None
 _ping_lock = threading.Lock()
 _prompt_hooks_registered = False
+_no_platform_handler_logged = False
 
 
 def get_mirror():
@@ -119,18 +125,27 @@ def prompt_settled(*, session_id="", kind="", prompt_id="", reason="", **_):
 
 
 def register_prompt_hooks(ctx) -> bool:
-    """`on_session_prompt` / `on_session_prompt_settled`, once per process. Never raises."""
+    """`on_session_prompt` / `on_session_prompt_settled`, once per process. Never raises.
+
+    Each hook is registered on its own: a Hermes that has no plugin hooks, or refuses these names,
+    loses that notice and logs it once — the rest of the plugin never depends on them.
+    """
     global _prompt_hooks_registered
     if _prompt_hooks_registered:
         return True
     registered = 0
+    register_hook = getattr(ctx, "register_hook", None)
     for hook, callback in (("on_session_prompt", prompt_opened),
                            ("on_session_prompt_settled", prompt_settled)):
+        if not callable(register_hook):
+            log.info("desktop-inbox: %s notices unavailable: this Hermes has no plugin hooks", hook)
+            continue
         try:
-            ctx.register_hook(hook, callback)
+            register_hook(hook, callback)
             registered += 1
-        except Exception:
-            log.exception("desktop-inbox: could not register %s", hook)
+        except Exception as exc:
+            log.info("desktop-inbox: %s notices unavailable: this Hermes refused the hook (%s)",
+                     hook, exc)
     _prompt_hooks_registered = True  # one attempt per process: a reload must not double them
     if registered:
         log.info("desktop-inbox: prompt notices are on (%s registered)", registered)
@@ -159,16 +174,29 @@ def start_mirror(ctx) -> bool:
 
     Never raises. `discord_channel` empty means nothing is registered at all — no handler, no
     hooks, no thread — so a user who never named a channel gets no Discord behaviour from F6 or F7.
+
+    Feature-detected: `ctx.register_platform_handler` is only called when the `ctx` we were handed
+    actually has it. Without it there is no Discord surface to reconcile into, so no thread starts —
+    polling the board forever for a surface that does not exist would be worse than no mirror. The
+    prompt hooks are probed the same way, one by one, and the plugin works with neither.
     """
-    global _mirror_thread
+    global _mirror_thread, _no_platform_handler_logged
     try:
         from . import settings
         channel = str(settings.get("discord_channel", "") or "").strip()
         if not channel:
             return False  # off: no handler, no hooks, no thread, nothing in the channel
-        ctx.register_platform_handler("discord", discord_factory)
+        register_handler = getattr(ctx, "register_platform_handler", None)
+        handler_available = callable(register_handler)
+        if handler_available:
+            register_handler("discord", discord_factory)
+        elif not _no_platform_handler_logged:
+            _no_platform_handler_logged = True  # once per process, however many reloads
+            log.info("Discord mirror unavailable: this Hermes has no plugin platform handler")
         # F7: prompts are event-driven — the hook fires when one opens, nothing polls.
         register_prompt_hooks(ctx)
+        if not handler_available:
+            return False  # no handler, no surface: the thread has nothing to mirror into
         if _mirror_thread is not None and _mirror_thread.is_alive():
             return True  # a second register() (reload) must not double the loop
         _mirror_thread = threading.Thread(target=loop, name="desktop-inbox-mirror", daemon=True)

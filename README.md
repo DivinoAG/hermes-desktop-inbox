@@ -272,6 +272,11 @@ prompts do not.
 The mapping between cards, notices and messages lives in `HERMES_HOME/inbox-mirror.db`; the pane
 stays the source of truth and the channel is a window onto it.
 
+The mirror and the prompt notices need a Hermes that offers `ctx.register_platform_handler` and the
+`on_session_prompt` hooks; both are feature-detected at load. Where a Hermes lacks them, the pane,
+cards, answers and page work unchanged and only these two stay off — one info line in the plugin
+log, no poller started.
+
 ## What the plugin reads, writes and runs
 
 - **Reads** `state.db` (read-only SQL) for the item conversations, `cron/jobs.json` and
