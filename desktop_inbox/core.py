@@ -584,16 +584,67 @@ def archive_card(board: str, task_id: str) -> dict:
     return {"ok": True}
 
 
+# One answer at a time per card, whichever surface pressed.
+#
+# The guard used to live only in the chat mirror's `handle_action`, and the page and the popover
+# answer over HTTP — straight past it. Two fast presses, or one in each surface, posted two
+# `ANSWER:` comments and unblocked the card twice. So the guard sits here, at the one place an
+# answer is actually written, and every caller inherits it.
+#
+# It is a file, not a set in memory: the dashboard reloads this module per request
+# (`dashboard/plugin_api.py`) and the mirror runs in the gateway process, so process memory covers
+# neither the reload nor the second process. `flock` is released by the kernel when the handle
+# closes, so an answer that dies mid-flight cannot wedge its card the way a stale lock file would.
+# The directory sits beside `inbox-mirror.db` in the Hermes home, never inside the user's inbox
+# project folder.
+
+
+def _answer_lock_dir() -> Path:
+    return settings.hermes_home() / "inbox-answering"
+
+
+@contextmanager
+def _answering(board: str, task_id: str):
+    """Hold this card's answer slot. Yields False when another caller already holds it."""
+    folder = _answer_lock_dir()
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        handle = open(folder / f"{board}.{task_id}.lock", "a")
+    except OSError:  # no writable home: never refuse a real answer over plumbing
+        yield True
+        return
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        handle.close()  # closing the handle drops the lock, even on an exception
+
+
 def answer_card(board: str, task_id: str, text: str, author: str | None = None) -> dict:
-    """Answer a blocked card from the pane: post `ANSWER: <text>`, then unblock it.
+    """Answer a blocked card from any surface: post `ANSWER: <text>`, then unblock it.
 
     The comment goes first and is never deleted: it is the record the worker reads. `ok` is True
     only when the read-back says the card is no longer `blocked` — the harness exit code is not
     proof. Any failure past the comment says the comment was already posted, so the caller never
     retries into a duplicate.
+
+    One answer at a time per card: the page, the popover and a chat button all land here, so the
+    second press is refused with `already answering` instead of writing a second comment.
     """
     if not re.fullmatch(r"[A-Za-z0-9._-]+", board or "") or not re.fullmatch(r"[A-Za-z0-9._-]+", task_id or ""):
         return {"ok": False, "error": "bad board or card id"}
+    with _answering(board, task_id) as mine:
+        if not mine:
+            return {"ok": False, "error": "already answering this card", "busy": True}
+        return _answer_now(board, task_id, text, author)
+
+
+def _answer_now(board: str, task_id: str, text: str, author: str | None = None) -> dict:
+    """The write itself. Callers hold the card's answer slot (see `_answering`)."""
     if board not in dict(board_dbs()):
         return {"ok": False, "error": "no such card"}
     answer = " ".join((text or "").split())

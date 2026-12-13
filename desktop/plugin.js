@@ -622,6 +622,16 @@ const DECISION_BUTTONS = 4
 const asDecision = value =>
   value && Array.isArray(value.options) && value.options.length >= 2 ? value : null
 
+// "Ship it — needs a migration first" is a label and its hint. A button carries the label only,
+// and the hint stays reachable on hover, so a long hint cannot turn the answer row into a wall.
+const decisionLabel = option => {
+  const text = String(option || '')
+  const at = text.indexOf(' — ')
+  return at < 0
+    ? { label: text, hint: '' }
+    : { label: text.slice(0, at).trim(), hint: text.slice(at + 3).trim() }
+}
+
 function CardDetail({ card, openAction, onAnswered }) {
   const [detail, setDetail] = useState(null)
   const [error, setError] = useState('')
@@ -856,6 +866,30 @@ function cardGroups(cards) {
     g.since = Math.max(g.since, card.since || 0)
   }
   return [...by.values()].sort((a, b) => (a.name === UNASSIGNED) - (b.name === UNASSIGNED) || b.since - a.since)
+}
+
+// `group_by_project` on the page, by the pane's own rules — literally the same `cardGroups`: a
+// header only where cards exist, groups newest card first with `Unassigned` last, and a single
+// group keeps today's flat list. Rows that are not cards (a waiting chat, a failed job) cannot sit
+// under a project header, so they stay in the one "Needs you" block above the cards instead of
+// trailing the last project, where they would read as belonging to it.
+function groupQueue(shown) {
+  if (!GROUP_BY_PROJECT) return shown
+  const cardRows = shown.filter(e => e.card)
+  const groups = cardRows.length ? cardGroups(cardRows.map(e => e.card)) : []
+  if (groups.length < 2) return shown
+  const byKey = new Map(cardRows.map(e => [e.key, e]))
+  const first = shown.findIndex(e => e.card)
+  const last = shown.length - 1 - [...shown].reverse().findIndex(e => e.card)
+  const trailing = shown.slice(last + 1)
+  return [
+    ...shown.slice(0, first),
+    ...trailing.filter(e => e.filter === 'needs'),
+    ...groups.flatMap(g =>
+      g.cards.map(c => ({ ...byKey.get(cardKey(c)), group: g.name, groupCount: g.cards.length }))
+    ),
+    ...trailing.filter(e => e.filter !== 'needs')
+  ]
 }
 
 // A project header inside "Needs you": the name, the count, and its rows folded or not. It is a
@@ -1894,6 +1928,8 @@ function deskEntries({ waiting, cards, failed, open, snoozed, done, act, setSnoo
       key: cardKey(c), group: 'Needs you', filter: 'needs', icon: 'project', tone: 'warn',
       title: c.title, kind, kindTone: 'warn', age: ago(c.since), unread: true,
       ask: c.reason || `${kind} Kanban card.`, meta: `Kanban · ${c.board} · ${c.id}`,
+      // The card itself, so the reading pane can answer it and the queue can group by its project.
+      card: c, decision: asDecision(c.decision),
       open: () => (c.chat_id ? openChat(c.chat_id) : host.navigate('/kanban')),
       done: () => act.archiveCard(c), doneLabel: 'Archive card'
     })
@@ -1965,6 +2001,125 @@ function Keys({ keys, children }) {
   return jsxs('span', { className: 'ibx-hint', children: [...keys.map(k => jsx(Kbd, { children: k }, k)), jsx('span', { children })] })
 }
 
+// Answering from the page. The reading pane is the page's decision surface: one button per option
+// and the free-text line, both through the endpoint the popover already uses
+// (`POST /card/<board>/<id>/answer`) and therefore through the one server-side guard, so a fast
+// second press — here, in the pane, or one in each — is refused with "already answering" instead of
+// posting a second ANSWER comment. A success leaves the row on screen until the next fetch stops
+// listing it, and holds the controls at "Answered" until then so nothing invites that second press.
+function PageAnswer({ card, decision }) {
+  const [text, setText] = useState('')
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [sent, setSent] = useState(false)
+  const [more, setMore] = useState(false)
+  const [fetched, setFetched] = useState(null)
+  // A board over core's detail cap sends rows without a body, and a Decision block written in the
+  // body is only in that body: read that one card, exactly as the popover does.
+  const lazy = !decision && !card.body && !(card.comments || []).length
+  useEffect(() => {
+    if (!lazy) return
+    let live = true
+    rest(`/card/${encodeURIComponent(card.board)}/${encodeURIComponent(card.id)}`)
+      .then(res => live && res?.ok && setFetched(asDecision(res.decision)))
+      .catch(() => {})
+    return () => {
+      live = false
+    }
+  }, [])
+
+  const choice = asDecision(decision) || fetched
+  const options = choice ? choice.options : []
+  const buttons = options.slice(0, DECISION_BUTTONS)
+  const extra = options.slice(DECISION_BUTTONS)
+
+  const answer = async value => {
+    const body = String(value || '').trim()
+    if (!body || busy || sent) return
+    setBusy(true)
+    setError('')
+    const res = await rest(`/card/${encodeURIComponent(card.board)}/${encodeURIComponent(card.id)}/answer`, {
+      method: 'POST',
+      body: { text: body }
+    }).catch(e => ({ ok: false, error: e?.message }))
+    if (res?.ok) {
+      tap()
+      setSent(true) // held until the row itself leaves, so a success cannot be pressed twice
+      refresh()
+      return
+    }
+    setBusy(false)
+    // A refusal from the guard lands here verbatim: "already answering this card".
+    setError(res?.error || 'Could not answer this card')
+  }
+
+  const locked = busy || sent
+  // No number badges: the page's digits switch filters, so a "1" here would promise a shortcut
+  // that answers nothing.
+  const option = (value, k) => {
+    const { label, hint } = decisionLabel(value)
+    return jsx('button', {
+      type: 'button',
+      className: 'ibx-detail-choice',
+      title: hint || undefined,
+      disabled: locked,
+      onClick: () => answer(value),
+      children: jsx('span', { className: 'ibx-detail-choice-text', children: label })
+    }, `o${k}`)
+  }
+
+  return jsxs('section', {
+    className: 'ibx-panswer',
+    children: [
+      choice &&
+        jsxs('div', {
+          className: 'ibx-detail-decision',
+          children: [
+            jsx('div', { className: 'ibx-detail-label', children: 'Decision' }),
+            jsx('div', { className: 'ibx-detail-question', children: choice.question }),
+            jsx('div', { className: 'ibx-detail-choices', children: buttons.map(option) }),
+            extra.length > 0 &&
+              jsx('button', {
+                type: 'button',
+                className: 'ibx-detail-more',
+                'aria-expanded': more,
+                disabled: locked,
+                onClick: () => setMore(v => !v),
+                children: more ? 'Fewer options' : `More (${extra.length})`
+              }),
+            more && jsx('div', { className: 'ibx-detail-choices', children: extra.map((o, k) => option(o, k + DECISION_BUTTONS)) })
+          ]
+        }),
+      error && jsx('div', { className: 'ibx-detail-note', 'data-tone': 'err', children: error }),
+      // Always there: a card with no options is answered by typing, and so is one with options.
+      jsxs('form', {
+        className: 'ibx-detail-answer',
+        onSubmit: e => {
+          e.preventDefault()
+          answer(text)
+        },
+        children: [
+          jsx('input', {
+            type: 'text',
+            className: 'ibx-detail-input',
+            value: text,
+            disabled: locked,
+            placeholder: choice ? 'Or type an answer…' : 'Answer this card…',
+            'aria-label': 'Answer',
+            onChange: e => setText(e.target.value)
+          }),
+          jsx('button', {
+            type: 'submit',
+            className: 'ibx-detail-send',
+            disabled: locked || !text.trim(),
+            children: sent ? 'Answered' : busy ? 'Sending…' : 'Answer'
+          })
+        ]
+      })
+    ]
+  })
+}
+
 function DeskPreview({ e, nav, act }) {
   if (!e) return null
   const i = e.item
@@ -1993,6 +2148,8 @@ function DeskPreview({ e, nav, act }) {
         ]
       }),
       e.ask && jsx('div', { className: 'ibx-ask', children: e.ask }),
+      // A card is answered here, not only in the docked pane's popover.
+      e.card && jsx(PageAnswer, { card: e.card, decision: e.decision }),
       e.latest && jsxs('section', {
         className: 'ibx-latest',
         children: [
@@ -2048,7 +2205,9 @@ function InboxDesk() {
   const counts = Object.fromEntries(FILTERS.map(f => [f.id, entries.filter(e => !e.muted && (f.id === 'all' || e.filter === f.id)).length]))
   const shown = entries.filter(e => filter === 'all' || e.filter === filter)
   const tabs = FILTERS.filter(f => f.id === 'all' || counts[f.id] > 0 || filter === f.id)
-  const order = shown.filter(e => !leaving.has(e.key))
+  // One order for the list and for the keyboard: project groups stand where the cards stand.
+  const listed = groupQueue(shown)
+  const order = listed.filter(e => !leaving.has(e.key))
   const live = entries.filter(e => !e.muted).length
   const zero = q.isSuccess && q.data?.ok !== false && live === 0
 
@@ -2061,13 +2220,17 @@ function InboxDesk() {
   }, [q.isSuccess, live])
 
   // Keep a current row: the first one at start, the one that took its place when a row leaves.
+  // A selection whose row is gone resolves in THIS render rather than in an effect below: waited
+  // for, the reading pane painted one frame of "Pick a row" between an answered card leaving the
+  // queue and its neighbour taking over.
   const selIndex = order.findIndex(e => e.key === sel)
   const lastIndex = useRef(0)
   if (selIndex >= 0) lastIndex.current = selIndex
+  const curKey = selIndex >= 0 ? sel : order.length ? order[Math.min(lastIndex.current, order.length - 1)].key : null
   useEffect(() => {
-    if (selIndex < 0 && order.length && !leaving.has(sel)) setSel(order[Math.min(lastIndex.current, order.length - 1)].key)
+    if (curKey !== sel) setSel(curKey)
   })
-  const current = order.find(e => e.key === sel) || null
+  const current = order.find(e => e.key === curKey) || null
 
   const scrollTo = key => requestAnimationFrame(() => listRef.current?.querySelector(`[data-row="${CSS.escape(key)}"]`)?.scrollIntoView({ block: 'nearest' }))
   const focus = () => rootRef.current?.focus({ preventScroll: true })
@@ -2152,10 +2315,16 @@ function InboxDesk() {
                 q.isPending && jsx('div', { className: 'ibx-skeleton', children: [0, 1, 2, 3, 4].map(k => jsx('div', {}, k)) }),
                 q.data?.ok === false && jsx('div', { className: 'ibx-note', children: `Backend error: ${q.data.error}` }),
                 q.isError && !q.data && jsx('div', { className: 'ibx-note', children: 'Inbox backend unreachable. Is desktop-inbox enabled?' }),
-                ...shown.flatMap(e => {
-                  const head = e.group !== lastGroup && jsx('div', { className: 'ibx-dgroup', children: e.group }, `g:${e.group}`)
+                ...listed.flatMap(e => {
+                  // A project header carries its count, like the pane's; every other group is a
+                  // section divider with no number of its own.
+                  const head = e.group !== lastGroup &&
+                    jsxs('div', {
+                      className: 'ibx-dgroup',
+                      children: [e.group, e.groupCount > 0 && jsx('span', { className: 'ibx-mono ibx-count', children: e.groupCount })]
+                    }, `${e.groupCount ? 'gp' : 'g'}:${e.group}`)
                   lastGroup = e.group
-                  return [head, jsx(DeskRow, { e, current: e.key === sel, leaving: leaving.has(e.key), onPick: pick }, e.key)]
+                  return [head, jsx(DeskRow, { e, current: e.key === curKey, leaving: leaving.has(e.key), onPick: pick }, e.key)]
                 }),
                 q.isSuccess && !shown.some(e => !e.muted) && filter !== 'all' && jsx('div', { className: 'ibx-note', children: 'Nothing of this kind waits on you.' }),
                 q.isSuccess && jsxs('button', {
@@ -2465,6 +2634,9 @@ const STYLES = `
 .ibx-pbtn[data-primary]:hover{background:color-mix(in srgb,var(--ui-accent) 88%,white)}
 .ibx-pbtn [data-slot=kbd],.ibx-pbtn kbd{margin-left:2px;opacity:.75}
 .ibx-ask{padding:10px 14px;border-left:2px solid var(--ui-accent);border-radius:0 8px 8px 0;background:color-mix(in srgb,var(--ui-accent) 8%,transparent);font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+/* Answering in the reading pane. The controls are the popover's, so an option looks the same on
+   both surfaces; only the seam is the page's own (a hairline above, no panel border). */
+.ibx-panswer{display:flex;flex-direction:column;gap:9px;padding-top:12px;border-top:1px solid var(--ui-stroke-secondary)}
 .ibx-latest{display:flex;flex-direction:column;gap:6px}
 .ibx-latest-label{font-size:11px;color:var(--ui-text-quaternary)}
 .ibx-latest-body{font-size:13px;line-height:1.6;color:var(--ui-text-secondary)}
