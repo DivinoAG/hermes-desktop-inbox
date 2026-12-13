@@ -411,7 +411,7 @@ function SnoozeMenu({ item, open, onOpenChange, onPick, onClosed, label }) {
   })
 }
 
-function Row({ rowKey, icon, iconTone, iconTip, title, sub, time, unread, muted, busy, actions, onOpen, onClick, nav, i }) {
+function Row({ rowKey, icon, iconTone, iconTip, title, sub, time, unread, muted, busy, actions, onOpen, onClick, haspopup, expanded, nav, i }) {
   const selected = nav.sel === rowKey
   return jsx('div', {
     className: 'ibx-collapse',
@@ -426,6 +426,10 @@ function Row({ rowKey, icon, iconTone, iconTip, title, sub, time, unread, muted,
         'data-unread': unread || undefined,
         'data-muted': muted || undefined,
         'aria-busy': busy || undefined,
+        // Radix puts these on the trigger of an open row; a closed card row advertises the same
+        // thing, so the popover does not exist for a screen reader only while it is open.
+        'aria-haspopup': haspopup ? 'dialog' : undefined,
+        'aria-expanded': haspopup ? !!expanded : undefined,
         className: cn('ibx-row', nav.entering && 'ibx-enter'),
         onClick: () => {
           nav.select(rowKey)
@@ -505,78 +509,93 @@ function WaitingRow({ s, nav, i }) {
   })
 }
 
-// Clicking a card opens this popover, not the chat: a single click gets the details, Enter (or the
-// popover's *Open chat*) opens the conversation, so the keyboard path never pays for a popover it
+// Clicking a card opens a details popover, not the chat: a single click gets the details, Enter (or
+// the popover's *Open chat*) opens the conversation, so the keyboard path never pays for a popover it
 // did not ask for. The popover is a Radix popover portaled out of the 300 px column, so it escapes
 // the dock and stays inside the window on the last row of a long list.
 // A card with no chat has no conversation to open: the popover shows *Open in board* instead, and
 // Enter keeps going to the board as it did before the popover existed.
-function CardRow({ card, nav, act, i, detail, onDetailChange }) {
+//
+// There is ONE popover for the queue, mounted by the pane and anchored to the open row (see
+// CardDetailPanel). A popover per row gave every row its own dismissable layer: clicking row B
+// dismissed row A's layer, mounted B's inside the same click, and then A's close — deferred by
+// Radix's focus scope — landed outside B's new layer and dismissed that one too. One click, and a
+// panel that flashed open and shut.
+function CardRow({ card, nav, act, i, open, onOpenChange }) {
   const kind = card.block_kind ? card.block_kind.replace('_', ' ') : 'blocked'
   const what = card.status === 'triage' ? 'Triage' : kind[0].toUpperCase() + kind.slice(1)
   const board = card.board && card.board !== 'default' && jsx('span', { className: 'ibx-tag', children: card.board }, 'board')
   const key = cardKey(card)
   // The one "open" this card has: its chat, or the board when there is none.
   const openCard = () => (card.chat_id ? openChat(card.chat_id) : openBoard())
-  // The popover's action mirrors that: *Open chat* with a conversation, *Open in board* without.
-  const openAction = card.chat_id
-    ? { icon: 'comment-discussion', label: 'Open chat', run: () => { onDetailChange(null); openChat(card.chat_id) } }
-    : { icon: 'project', label: 'Open in board', run: () => { onDetailChange(null); openBoard() } }
-  // Radix needs a DOM node to anchor on, and Esc must put the caret back on the row itself.
-  const anchor = useRef(null)
-  const focusRow = () =>
-    (anchor.current?.querySelector('[data-row]') || document.querySelector(`[data-row="${CSS.escape(key)}"]`))?.focus({ preventScroll: true })
-  return jsxs(Popover, {
-    open: detail === key,
-    onOpenChange: o => onDetailChange(o ? key : null),
+  const anchor = jsxs('div', {
+    className: 'ibx-detail-anchor',
     children: [
-      jsx(
-        PopoverTrigger,
-        {
+      // The popover's anchor is a point stretched over the row (`inset: 0`), so Radix measures the
+      // row's own box and the panel lands where it always did. It is a sibling of the row, not a
+      // wrapper: opening the popover must never re-mount the row, or the caret it just got is lost.
+      // It takes no pointer events — the row below owns the click.
+      open &&
+        jsx(PopoverTrigger, {
           asChild: true,
-          children: jsx('div', {
-            ref: anchor,
-            className: 'ibx-detail-anchor',
-            children: jsx(Row, {
-              rowKey: key,
-              i,
-              icon: 'project',
-              iconTone: 'warn',
-              iconTip: `Kanban card · ${card.board} · ${card.id}`,
-              title: card.title,
-              sub: [board, `${what}${card.reason ? ` · ${card.reason}` : ''}`],
-              time: ago(card.since),
-              actions: jsx(IconButton, { label: 'Archive card (e)', icon: 'archive', onClick: () => act.archiveCard(card) }),
-              // The trigger opens the popover; the row itself only selects.
-              onClick: () => {},
-              onOpen: openCard,
-              nav
-            })
-          })
-        },
-        'row'
-      ),
-      jsx(PopoverContent, {
-        className: 'ibx-detail',
-        'data-ibx-detail': '',
-        'aria-label': card.title,
-        side: 'left', // the pane is a right dock: the panel opens over the app, never off-screen
-        align: 'start',
-        sideOffset: 8,
-        collisionPadding: 8, // Radix flips/shifts, so the last row of a long list still fits
-        onCloseAutoFocus: e => {
-          e.preventDefault() // not the anchor: back to the row, where j/k/e live
-          focusRow()
-        },
-        // `openAction` is *Open chat* for a card with a conversation and *Open in board* otherwise.
-        children: jsx(CardDetail, {
-          card,
-          openAction,
-          // An answer closes the popover; the refetch that follows is what removes the row.
-          onAnswered: () => onDetailChange(null)
-        })
-      }, 'detail')
-    ]
+          children: jsx('span', { className: 'ibx-detail-anchor-point', 'aria-hidden': true })
+        }, 'anchor'),
+      jsx(Row, {
+        rowKey: key,
+        i,
+        icon: 'project',
+        iconTone: 'warn',
+        iconTip: `Kanban card · ${card.board} · ${card.id}`,
+        title: card.title,
+        sub: [board, `${what}${card.reason ? ` · ${card.reason}` : ''}`],
+        time: ago(card.since),
+        actions: jsx(IconButton, { label: 'Archive card (e)', icon: 'archive', onClick: () => act.archiveCard(card) }),
+        // The row selects the card and opens the popover on it; a second click on the row that owns
+        // the open popover closes it.
+        onClick: () => onOpenChange(open ? null : key),
+        onOpen: openCard,
+        haspopup: true,
+        expanded: open,
+        nav
+      }, 'row')
+    ].filter(Boolean)
+  })
+  // The open row IS the popover's anchor. The SDK exports no PopoverAnchor, but Popover's trigger
+  // places its own popper anchor when the popover has no custom one — so the row that owns the
+  // popover carries it, and the other rows are plain rows with no layer to dismiss.
+  return anchor
+}
+
+// The one popover's body: whatever card is selected. Keyed by the card, so the answer box and the
+// lazily fetched card detail belong to the card on screen and never carry over to the next one.
+function CardDetailPanel({ card, onClose, focusRow }) {
+  // The popover's action mirrors the row: *Open chat* with a conversation, *Open in board* without.
+  const openAction = card.chat_id
+    ? { icon: 'comment-discussion', label: 'Open chat', run: () => { onClose(); openChat(card.chat_id) } }
+    : { icon: 'project', label: 'Open in board', run: () => { onClose(); openBoard() } }
+  return jsx(PopoverContent, {
+    className: 'ibx-detail',
+    'data-ibx-detail': '',
+    'aria-label': card.title,
+    side: 'left', // the pane is a right dock: the panel opens over the app, never off-screen
+    align: 'start',
+    sideOffset: 8,
+    collisionPadding: 8, // Radix flips/shifts, so the last row of a long list still fits
+    // A press on a card row is a switch, not a dismissal: that row's click moves the popover to it.
+    // Closing the layer here would unmount it mid-interaction, and the close-focus Radix defers
+    // then lands outside the reopened layer and shuts it — one click, a panel that flashes. Only
+    // card rows count: a press anywhere else (an inbox row, the app behind the dock) still closes.
+    onInteractOutside: e => {
+      if (e.detail.originalEvent.target?.closest?.('.ibx-detail-anchor')) e.preventDefault()
+    },
+    onCloseAutoFocus: e => {
+      e.preventDefault() // not the anchor: back to the row, where j/k/e live
+      focusRow()
+    },
+    // An answer closes the popover; the refetch that follows is what removes the row. `CardDetail`
+    // is keyed by the card, so the answer box and the fetched detail reset with the card while the
+    // panel — and its layer — stay mounted across a switch.
+    children: jsx(CardDetail, { card, openAction, onAnswered: onClose }, cardKey(card))
   })
 }
 
@@ -1513,7 +1532,11 @@ function InboxPane() {
       })
     })
   let n = 0
-  const cardEl = c => jsx(CardRow, { card: c, nav, act: act.current, i: n++, detail: detailKey, onDetailChange: setDetail }, cardKey(c))
+  const cardEl = c => jsx(CardRow, { card: c, nav, act: act.current, i: n++, open: detailKey === cardKey(c), onOpenChange: setDetail }, cardKey(c))
+  // The card the one popover shows, and the seam where its layer lives: the popover is mounted by
+  // the pane, not by a row, so selecting another card swaps the anchor and the body under a single
+  // dismissable layer instead of closing one layer and mounting the next.
+  const detailCard = detailKey ? cards.find(c => cardKey(c) === detailKey) : null
 
   return jsxs('div', {
     ref: rootRef,
@@ -1533,69 +1556,85 @@ function InboxPane() {
       if (e.relatedTarget) hadFocus.current = false
     },
     children: [
-      jsx(ScrollArea, {
-        className: 'min-h-0 flex-1',
-        children: jsxs('div', {
-          className: 'ibx-list',
-          children: [
-            jsx(TasksSection, {}, 'tasks'),
-            q.isPending && jsx('div', { className: 'ibx-skeleton', children: [0, 1, 2].map(k => jsx('div', {}, k)) }),
-            q.data?.ok === false && jsx('div', { className: 'ibx-note', children: `Backend error: ${q.data.error}` }),
-            q.isError && !q.data && jsx('div', { className: 'ibx-note', children: 'Inbox backend unreachable. Is desktop-inbox enabled (hermes plugins enable desktop-inbox)?' }),
-            hook && hook.enabled && hook.ok === false &&
-              jsx(Tip, { label: hook.error || 'The webhook listener could not start', children: jsx('div', { className: 'ibx-note', children: `Webhook listener down (port ${hook.port ?? '?'})` }) }),
-            attention > 0 &&
-              jsxs(Section, {
-                title: 'Needs you',
-                count: attention,
-                tools: tools('needs'),
-                children: [
-                  ...waiting.map(s => jsx(WaitingRow, { s, nav, i: n++ }, `w:${s.id}`)),
-                  ...(grouped
-                    ? groups.flatMap(g => [
-                        jsx(CardGroupHeader, {
-                          key: `g:${g.name}`,
-                          rowKey: `g:${g.name}`,
-                          name: g.name,
-                          count: g.cards.length,
-                          open: !foldedGroups.has(g.name),
-                          onToggle: () => toggleGroup(g.name),
-                          nav
-                        }),
-                        ...(foldedGroups.has(g.name) ? [] : g.cards.map(cardEl))
-                      ])
-                    : cards.map(cardEl)),
-                  ...failed.map(j => jsx(FailedRow, { job: j, nav, i: n++ }, `f:${j.id}`))
-                ]
-              }),
-            open.length > 0 &&
-              jsx(Section, { title: 'Inbox', count: open.length, tools: tools('inbox'), children: open.map(i => jsx(ItemRow, { item: i, nav, act: act.current, i: n++ }, i.id)) }),
-            zero && jsx(InboxZero, { celebrate, ui: q.data?.ui }),
-            snoozed.length > 0 &&
-              jsx(Section, {
-                title: 'Snoozed',
-                count: snoozed.length,
-                tools: tools('snoozed'),
-                collapsible: true,
-                open: showSnoozed,
-                onToggle: () => setShowSnoozed(v => !v),
-                children: snoozed.map(i => jsx(ItemRow, { item: i, nav, act: act.current }, i.id))
-              }),
-            q.isSuccess &&
-              jsx(Section, {
-                title: 'Done',
-                count: showDone ? done.length : null,
-                tools: tools('done'),
-                collapsible: true,
-                open: showDone,
-                onToggle: () => setShowDone(v => !v),
-                children: showDone && done.length === 0 && !q.isFetching
-                  ? jsx('div', { className: 'ibx-note', children: `Nothing closed in the last ${q.data?.ui?.done_days ?? 7} days.` })
-                  : done.map(i => jsx(ItemRow, { item: i, nav, act: act.current }, i.id))
-              })
-          ]
-        })
-      }),
+      jsxs(Popover, {
+        // One popover for the queue. `open` is the selection, so a row switch moves the panel
+        // rather than closing one popover and opening the next.
+        open: !!detailCard,
+        onOpenChange: o => {
+          if (!o) setDetail(null)
+        },
+        children: [
+          jsx(ScrollArea, {
+            className: 'min-h-0 flex-1',
+            children: jsxs('div', {
+              className: 'ibx-list',
+              children: [
+                jsx(TasksSection, {}, 'tasks'),
+                q.isPending && jsx('div', { className: 'ibx-skeleton', children: [0, 1, 2].map(k => jsx('div', {}, k)) }),
+                q.data?.ok === false && jsx('div', { className: 'ibx-note', children: `Backend error: ${q.data.error}` }),
+                q.isError && !q.data && jsx('div', { className: 'ibx-note', children: 'Inbox backend unreachable. Is desktop-inbox enabled (hermes plugins enable desktop-inbox)?' }),
+                hook && hook.enabled && hook.ok === false &&
+                  jsx(Tip, { label: hook.error || 'The webhook listener could not start', children: jsx('div', { className: 'ibx-note', children: `Webhook listener down (port ${hook.port ?? '?'})` }) }),
+                attention > 0 &&
+                  jsxs(Section, {
+                    title: 'Needs you',
+                    count: attention,
+                    tools: tools('needs'),
+                    children: [
+                      ...waiting.map(s => jsx(WaitingRow, { s, nav, i: n++ }, `w:${s.id}`)),
+                      ...(grouped
+                        ? groups.flatMap(g => [
+                            jsx(CardGroupHeader, {
+                              key: `g:${g.name}`,
+                              rowKey: `g:${g.name}`,
+                              name: g.name,
+                              count: g.cards.length,
+                              open: !foldedGroups.has(g.name),
+                              onToggle: () => toggleGroup(g.name),
+                              nav
+                            }),
+                            ...(foldedGroups.has(g.name) ? [] : g.cards.map(cardEl))
+                          ])
+                        : cards.map(cardEl)),
+                      ...failed.map(j => jsx(FailedRow, { job: j, nav, i: n++ }, `f:${j.id}`))
+                    ]
+                  }),
+                open.length > 0 &&
+                  jsx(Section, { title: 'Inbox', count: open.length, tools: tools('inbox'), children: open.map(i => jsx(ItemRow, { item: i, nav, act: act.current, i: n++ }, i.id)) }),
+                zero && jsx(InboxZero, { celebrate, ui: q.data?.ui }),
+                snoozed.length > 0 &&
+                  jsx(Section, {
+                    title: 'Snoozed',
+                    count: snoozed.length,
+                    tools: tools('snoozed'),
+                    collapsible: true,
+                    open: showSnoozed,
+                    onToggle: () => setShowSnoozed(v => !v),
+                    children: snoozed.map(i => jsx(ItemRow, { item: i, nav, act: act.current }, i.id))
+                  }),
+                q.isSuccess &&
+                  jsx(Section, {
+                    title: 'Done',
+                    count: showDone ? done.length : null,
+                    tools: tools('done'),
+                    collapsible: true,
+                    open: showDone,
+                    onToggle: () => setShowDone(v => !v),
+                    children: showDone && done.length === 0 && !q.isFetching
+                      ? jsx('div', { className: 'ibx-note', children: `Nothing closed in the last ${q.data?.ui?.done_days ?? 7} days.` })
+                      : done.map(i => jsx(ItemRow, { item: i, nav, act: act.current }, i.id))
+                  })
+              ]
+            })
+          }),
+          detailCard &&
+            jsx(CardDetailPanel, {
+              card: detailCard,
+              onClose: () => setDetail(null),
+              focusRow: () => focusRow(nav.sel)
+            })
+        ]
+      }, 'popover'),
       jsxs('footer', {
         className: 'ibx-keys ibx-mono',
         children: HINTS[order[selIndex]?.kind] || HINTS.default
@@ -2256,7 +2295,8 @@ const STYLES = `
 .ibx-menu-label{padding:4px 8px 2px;font-size:11px;color:var(--ui-text-tertiary)}
 .ibx-menu-item{display:flex;gap:8px;align-items:center;font-size:12px}
 .ibx-menu-key{font-family:var(--font-mono,monospace);font-size:10px;width:10px;color:var(--ui-text-quaternary)}
-.ibx-detail-anchor{display:block;outline:none}
+.ibx-detail-anchor{position:relative;display:block;outline:none}
+.ibx-detail-anchor-point{position:absolute;inset:0;pointer-events:none}
 /* The card details popover: portaled out of the 300 px dock, so it gets its own width and
    scrolls its body instead of the list. It never scrolls sideways: content wider than the panel
    is wrapped, and a horizontal scrollbar here only ever revealed the popover's own caret arrow
